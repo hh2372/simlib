@@ -1,0 +1,445 @@
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+}
+
+base {
+    archivesName = "${mod_id}-core"
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+    withSourcesJar()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 17
+}
+
+dependencies {
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.10.3'
+}
+
+test {
+    useJUnitPlatform()
+    // Structured noise terrain (+-50 relief, bridge/port) builds denser heightfields,
+    // so 128-chunk scenario worlds need more than the default worker heap.
+    maxHeapSize = findProperty('testMaxHeap') ?: '2g'
+}
+
+javadoc {
+    options {
+        encoding = 'UTF-8'
+        docEncoding = 'UTF-8'
+        charSet = 'UTF-8'
+        // The codebase documents API semantics in the overview and contract docs;
+        // keep javadoc generation tolerant of missing comments / loose HTML.
+        addStringOption('Xdoclint:none', '-quiet')
+        title = "SimLib core API ${version}"
+    }
+}
+
+tasks.register('runOfflineLodViewer', JavaExec) {
+    group = 'simlib'
+    description = 'Run the core-only LOD debug viewer from cached .slod terrain files.'
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.debug.LodOfflineViewer'
+    workingDir = rootProject.projectDir
+    standardInput = System.in
+    systemProperty 'simlib.lod.parallel', findProperty('parallel') ?: true
+    systemProperty 'simlib.lod.parallelWorkers', findProperty('parallelWorkers') ?: 0
+    if (project.hasProperty('world')) {
+        args "--world=${project.property('world')}"
+    }
+    if (project.hasProperty('terrainRoot')) {
+        args "--terrainRoot=${project.property('terrainRoot')}"
+    }
+    if (project.hasProperty('runDir')) {
+        args "--runDir=${project.property('runDir')}"
+    }
+    if (project.hasProperty('rayDebug')) {
+        args "--rayDebug"
+    }
+    if (project.hasProperty('rayDebugLoadBlockRadius')) {
+        args "--rayDebugLoadBlockRadius=${project.property('rayDebugLoadBlockRadius')}"
+    }
+    if (project.hasProperty('loadBlockRadius')) {
+        args "--loadBlockRadius=${project.property('loadBlockRadius')}"
+    }
+}
+
+tasks.register('runLodWebPreview', JavaExec) {
+    group = 'simlib'
+    description = 'Run the standalone radar/IR web preview without Minecraft or a mod loader.'
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.debug.LodWebPreviewLauncher'
+    // The guidance world bakes/loads 262144 chunks; the default heap (25% RAM) OOM-kills
+    // the JVM silently under sustained load. Give the preview a real budget.
+    maxHeapSize = findProperty('maxHeap') ?: '4g'
+    workingDir = rootProject.projectDir
+    systemProperty 'simlib.lod.parallel', findProperty('parallel') ?: true
+    systemProperty 'simlib.lod.parallelWorkers', findProperty('parallelWorkers') ?: 0
+    ['world', 'terrainRoot', 'runDir', 'port', 'demo', 'loadTerrain', 'terrainLoadBlockRadius', 'openBrowser', 'runSeconds'].each { name ->
+        if (project.hasProperty(name)) {
+            args "--${name}=${project.property(name)}"
+        }
+    }
+    if (project.hasProperty('rayDebug')) {
+        args '--rayDebug'
+    }
+}
+
+tasks.register('runOcclusionStressBenchmark', JavaExec) {
+    group = 'simlib'
+    description = 'Run a CPU stress benchmark for batched LOD occlusion queries.'
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.debug.OcclusionStressBenchmark'
+    systemProperty 'simlib.lod.parallel', findProperty('parallel') ?: true
+    systemProperty 'simlib.lod.parallelWorkers', findProperty('parallelWorkers') ?: 0
+    args(
+            "--seekers=${findProperty('seekers') ?: 128}",
+            "--scanHz=${findProperty('scanHz') ?: 50}",
+            "--samplesPerSeeker=${findProperty('samplesPerSeeker') ?: 32}",
+            "--entities=${findProperty('entities') ?: 128}",
+            "--terrainChunkRadius=${findProperty('terrainChunkRadius') ?: 8}",
+            "--terrainShellDepth=${findProperty('terrainShellDepth') ?: 3}",
+            "--seekerOffsetChunks=${findProperty('seekerOffsetChunks') ?: 26}",
+            "--warmupFrames=${findProperty('warmupFrames') ?: 10}",
+            "--frames=${findProperty('frames') ?: 100}",
+            "--opaqueThreshold=${findProperty('opaqueThreshold') ?: 0.5}",
+            "--seed=${findProperty('seed') ?: 7}"
+    )
+}
+
+tasks.register('runRaycastComparisonBenchmark', JavaExec) {
+    group = 'simlib'
+    description = 'Head-to-head benchmark: SimLib HybridTerrainIndex vs Shaolib block DDA raycasts on the same terrain.'
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.debug.RaycastComparisonBenchmark'
+    maxHeapSize = '2g'
+    args(
+            "--rays=${findProperty('rays') ?: 10000}",
+            "--warmup=${findProperty('warmup') ?: 3}",
+            "--passes=${findProperty('passes') ?: 7}",
+            "--seed=${findProperty('seed') ?: 20260825}"
+    )
+}
+
+tasks.register('runIrFrameStressBenchmark', JavaExec) {
+    group = 'simlib'
+    description = 'Run an IR seeker frame stress benchmark with moving seekers and physical entities.'
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.debug.IrFrameStressBenchmark'
+    systemProperty 'simlib.lod.parallel', findProperty('parallel') ?: true
+    systemProperty 'simlib.lod.parallelWorkers', findProperty('parallelWorkers') ?: 0
+    systemProperty 'simlib.ir.debugTiming', findProperty('irDebugTiming') ?: false
+    systemProperty 'simlib.capture.debugTiming', findProperty('captureDebugTiming') ?: false
+    systemProperty 'simlib.sensor.entityStaticCache', findProperty('entityStaticCache') ?: true
+    args(
+            "--terrainVoxelRadius=${findProperty('terrainVoxelRadius') ?: 1000}",
+            "--seekers=${findProperty('seekers') ?: 64}",
+            "--entities=${findProperty('entities') ?: 128}",
+            "--entitySizeX=${findProperty('entitySizeX') ?: 24}",
+            "--entitySizeY=${findProperty('entitySizeY') ?: 12}",
+            "--entitySizeZ=${findProperty('entitySizeZ') ?: 24}",
+            "--width=${findProperty('width') ?: 16}",
+            "--height=${findProperty('height') ?: 16}",
+            "--patchResolution=${findProperty('patchResolution') ?: 16}",
+            "--terrainShellDepth=${findProperty('terrainShellDepth') ?: 3}",
+            "--maxRange=${findProperty('maxRange') ?: 2000}",
+            "--fovDegrees=${findProperty('fovDegrees') ?: 70}",
+            "--maxTargets=${findProperty('maxTargets') ?: 16}",
+            "--maxSamplesPerTarget=${findProperty('maxSamplesPerTarget') ?: 16}",
+            "--maxOcclusionRays=${findProperty('maxOcclusionRays') ?: 256}",
+            "--warmupFrames=${findProperty('warmupFrames') ?: 5}",
+            "--frames=${findProperty('frames') ?: 50}",
+            "--opaqueThreshold=${findProperty('opaqueThreshold') ?: 0.5}",
+            "--budgetMs=${findProperty('budgetMs') ?: 50}",
+            "--moveEntities=${findProperty('moveEntities') ?: true}",
+            "--seed=${findProperty('seed') ?: 7}"
+    )
+}
+
+tasks.register('runBlockShipIrActualCapture', JavaExec) {
+    group = 'simlib'
+    description = 'Capture source-only 1024x1024 block-ship IR PNGs from 26 camera angles.'
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.debug.BlockShipIrActualCapture'
+    maxHeapSize = findProperty('maxHeap') ?: '6g'
+    workingDir = rootProject.projectDir
+    systemProperty 'java.awt.headless', true
+    systemProperty 'simlib.lod.parallel', findProperty('parallel') ?: true
+    systemProperty 'simlib.lod.parallelWorkers', findProperty('parallelWorkers') ?: 0
+    ['output', 'resolution', 'views'].each { name ->
+        if (project.hasProperty(name)) {
+            args "--${name}=${project.property(name)}"
+        }
+    }
+}
+
+tasks.register('runBlockShipIrTheoryCapture', JavaExec) {
+    group = 'simlib'
+    description = 'Render independent theoretical 1024x1024 block-ship unit-face IR PNGs.'
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.debug.BlockShipIrTheoryCapture'
+    maxHeapSize = findProperty('maxHeap') ?: '3g'
+    workingDir = rootProject.projectDir
+    systemProperty 'java.awt.headless', true
+    ['output', 'resolution', 'views'].each { name ->
+        if (project.hasProperty(name)) {
+            args "--${name}=${project.property(name)}"
+        }
+    }
+}
+
+tasks.register('runBlockShipIrComparison', JavaExec) {
+    group = 'verification'
+    description = 'Capture actual/theory block-ship IR PNGs, write diffs, and fail on face/color mismatch.'
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.debug.BlockShipIrComparison'
+    maxHeapSize = findProperty('maxHeap') ?: '6g'
+    workingDir = rootProject.projectDir
+    systemProperty 'java.awt.headless', true
+    systemProperty 'simlib.lod.parallel', findProperty('parallel') ?: true
+    systemProperty 'simlib.lod.parallelWorkers', findProperty('parallelWorkers') ?: 0
+    ['output', 'resolution', 'views'].each { name ->
+        if (project.hasProperty(name)) {
+            args "--${name}=${project.property(name)}"
+        }
+    }
+    if (project.hasProperty('allowMismatch') && project.property('allowMismatch').toString().toBoolean()) {
+        args '--allowMismatch'
+    }
+}
+
+tasks.register('runGameplaySensorSimulation', JavaExec) {
+    group = 'simlib'
+    description = 'Run reproducible radar/IR gameplay accuracy and 15km pressure simulations.'
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.debug.GameplaySensorSimulationBenchmark'
+    maxHeapSize = findProperty('maxHeap') ?: '4g'
+    systemProperty 'simlib.lod.parallel', findProperty('parallel') ?: true
+    systemProperty 'simlib.lod.parallelWorkers', findProperty('parallelWorkers') ?: 0
+    args(
+            "--output=${findProperty('output') ?: "${buildDir}/reports/gameplay-simulation"}",
+            "--areaMeters=${findProperty('areaMeters') ?: 15000}",
+            "--stressSeconds=${findProperty('stressSeconds') ?: 60}",
+            "--recordFrames=${findProperty('recordFrames') ?: 120}",
+            "--seed=${findProperty('seed') ?: 20260718}"
+    )
+}
+
+tasks.register('runMissileSalvoStressBenchmark', JavaExec) {
+    group = 'simlib'
+    description = 'Run a 24v24 missile salvo LOD stress benchmark.'
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.debug.MissileSalvoStressBenchmark'
+    systemProperty 'simlib.lod.parallel', findProperty('parallel') ?: true
+    systemProperty 'simlib.lod.parallelWorkers', findProperty('parallelWorkers') ?: 0
+    systemProperty 'simlib.ir.debugTiming', findProperty('irDebugTiming') ?: false
+    systemProperty 'simlib.capture.debugTiming', findProperty('captureDebugTiming') ?: false
+    systemProperty 'simlib.sensor.entityStaticCache', findProperty('entityStaticCache') ?: true
+    args(
+            "--playersPerTeam=${findProperty('playersPerTeam') ?: 24}",
+            "--missilesPerPlayer=${findProperty('missilesPerPlayer') ?: 10}",
+            "--aircraftSizeX=${findProperty('aircraftSizeX') ?: 100}",
+            "--aircraftSizeY=${findProperty('aircraftSizeY') ?: 20}",
+            "--aircraftSizeZ=${findProperty('aircraftSizeZ') ?: 50}",
+            "--teamSeparation=${findProperty('teamSeparation') ?: 10000}",
+            "--width=${findProperty('width') ?: 16}",
+            "--height=${findProperty('height') ?: 16}",
+            "--patchResolution=${findProperty('patchResolution') ?: 16}",
+            "--maxRange=${findProperty('maxRange') ?: 12000}",
+            "--fovDegrees=${findProperty('fovDegrees') ?: 70}",
+            "--maxTargets=${findProperty('maxTargets') ?: 24}",
+            "--maxSamplesPerTarget=${findProperty('maxSamplesPerTarget') ?: 16}",
+            "--maxOcclusionRays=${findProperty('maxOcclusionRays') ?: 256}",
+            "--warmupFrames=${findProperty('warmupFrames') ?: 5}",
+            "--frames=${findProperty('frames') ?: 50}",
+            "--opaqueThreshold=${findProperty('opaqueThreshold') ?: 0.5}",
+            "--budgetMs=${findProperty('budgetMs') ?: 50}",
+            "--parallel=${findProperty('parallel') ?: true}",
+            "--parallelWorkers=${findProperty('parallelWorkers') ?: 0}"
+    )
+}
+
+tasks.register('runRealBackendCeiling', JavaExec) {
+    group = 'simlib'
+    description = 'Sweep IR seeker counts over real terrain + blueprint vessels to find the 20Hz backend ceiling.'
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.debug.RealBackendCeilingBenchmark'
+    maxHeapSize = findProperty('maxHeap') ?: '4g'
+    workingDir = rootProject.projectDir
+    systemProperty 'simlib.lod.parallel', findProperty('parallel') ?: true
+    systemProperty 'simlib.lod.parallelWorkers', findProperty('parallelWorkers') ?: 0
+    systemProperty 'simlib.ir.debugTiming', findProperty('irDebugTiming') ?: false
+    systemProperty 'simlib.capture.debugTiming', findProperty('captureDebugTiming') ?: false
+    systemProperty 'simlib.sensor.entityStaticCache', findProperty('entityStaticCache') ?: true
+    args(
+            "--vessels=${findProperty('vessels') ?: 10}",
+            "--frames=${findProperty('frames') ?: 40}",
+            "--warmup=${findProperty('warmup') ?: 5}",
+            "--radiusChunks=${findProperty('radiusChunks') ?: 128}",
+            "--maxRange=${findProperty('maxRange') ?: 4800.0}",
+            "--fovDegrees=${findProperty('fovDegrees') ?: 70.0}",
+            "--width=${findProperty('width') ?: 16}",
+            "--height=${findProperty('height') ?: 16}",
+            "--archetype=${findProperty('archetype') ?: 'mixed'}",
+            "--terrainSeed=${findProperty('terrainSeed') ?: 'random'}",
+            "--worldId=${findProperty('worldId') ?: 'ceiling-real'}",
+            "--loadFromDisk=${findProperty('loadFromDisk') ?: ''}",
+            "--compactAfterLoad=${findProperty('compactAfterLoad') ?: false}",
+            "--terrainRoot=${findProperty('terrainRoot') ?: '.tmp/simlib-lod/terrain'}"
+    )
+}
+
+tasks.register('runBedrockDiagnostic', JavaExec) {
+    group = 'simlib'
+    description = 'Diagnose bedrock layer data from MCA region files.'
+    dependsOn classes, testClasses
+    classpath = sourceSets.main.runtimeClasspath + sourceSets.test.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.lod.BedrockDiagnostic'
+    workingDir = rootProject.projectDir
+    args(
+            project.findProperty('regionDir') ?: "${rootProject.projectDir}/../modsself/run/saves/新的世界/region",
+            project.findProperty('chunkX') ?: 0,
+            project.findProperty('chunkZ') ?: 0,
+            project.findProperty('cellY') ?: -16
+    )
+}
+
+tasks.register('runVoidBedrockDiagnostic', JavaExec) {
+    group = 'simlib'
+    description = 'Dump void-above bedrock layer block-by-block.'
+    dependsOn classes, testClasses
+    classpath = sourceSets.main.runtimeClasspath + sourceSets.test.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.lod.VoidBedrockDiagnostic'
+    workingDir = rootProject.projectDir
+    args(
+            project.findProperty('regionDir') ?: "${rootProject.projectDir}/../modsself/run/saves/新的世界/region",
+            project.findProperty('chunkX') ?: 0,
+            project.findProperty('chunkZ') ?: 0
+    )
+}
+
+tasks.register('runSectionDiagnostic', JavaExec) {
+    group = 'simlib'
+    description = 'Dump raw NBT sections from MCA region files.'
+    dependsOn classes, testClasses
+    classpath = sourceSets.main.runtimeClasspath + sourceSets.test.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.lod.SectionDiagnostic'
+    workingDir = rootProject.projectDir
+    args(
+            project.findProperty('regionDir') ?: "${rootProject.projectDir}/../modsself/run/saves/新的世界/region",
+            project.findProperty('chunkX') ?: 0,
+            project.findProperty('chunkZ') ?: 0
+    )
+}
+
+tasks.register('runHudFrameBenchmark', JavaExec) {
+    group = 'simlib'
+    description = 'Run the HUD frame build/interpolate benchmark.'
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.hud.HudFrameBenchmark'
+    args(
+            findProperty('commands') ?: 20_000,
+            findProperty('iterations') ?: 200
+    )
+}
+
+tasks.register('runGuidanceMatrix', JavaExec) {
+    group = 'simlib'
+    description = 'Run the guidance verification test matrix (missile salvo vs vessels) and write report.json.'
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.debug.guidance.GuidanceMatrixRunner'
+    workingDir = rootProject.projectDir
+    systemProperty 'simlib.lod.parallel', findProperty('parallel') ?: true
+    systemProperty 'simlib.lod.parallelWorkers', findProperty('parallelWorkers') ?: 0
+}
+
+tasks.register('runGuidanceAutomation', JavaExec) {
+    group = 'simlib'
+    description = 'Run the data-driven guidance automation harness (maneuvers + launch matrix + perf) and write the JSON report.'
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.debug.guidance.GuidanceAutomationHarness'
+    maxHeapSize = findProperty('maxHeap') ?: '3g'
+    workingDir = rootProject.projectDir
+    systemProperty 'simlib.lod.parallel', findProperty('parallel') ?: true
+    systemProperty 'simlib.lod.parallelWorkers', findProperty('parallelWorkers') ?: 0
+    if (project.hasProperty('report')) {
+        args project.property('report')
+    }
+}
+
+tasks.register('runGuidanceScenarioSuite', JavaExec) {
+    group = 'simlib'
+    description = 'Run the curated guidance scenario suite (noise terrain + realistic engagements) into core/.tmp/guidance-runs.'
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.debug.guidance.GuidanceScenarioSuite'
+    workingDir = rootProject.projectDir
+    systemProperty 'simlib.lod.parallel', findProperty('parallel') ?: true
+    systemProperty 'simlib.lod.parallelWorkers', findProperty('parallelWorkers') ?: 0
+    if (project.hasProperty('runsDir')) {
+        args project.property('runsDir')
+    }
+}
+
+tasks.register('runGuidanceWorldBake', JavaExec) {
+    group = 'simlib'
+    description = 'Bake the guidance-range noise terrain into standard .slor terrain files.'
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.debug.guidance.GuidanceWorldBaker'
+    workingDir = rootProject.projectDir
+    ['world', 'seed', 'radius', 'terrainRoot'].each { name ->
+        if (project.hasProperty(name)) {
+            args "--${name}=${project.property(name)}"
+        }
+    }
+}
+
+tasks.register('runGuidanceLivePreview', JavaExec) {
+    group = 'simlib'
+    description = 'Run the live guidance-world preview (vessels, missiles and 3D viewer in one LOD world).'
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.debug.guidance.GuidanceLivePreviewLauncher'
+    workingDir = rootProject.projectDir
+    systemProperty 'simlib.lod.parallel', findProperty('parallel') ?: true
+    systemProperty 'simlib.lod.parallelWorkers', findProperty('parallelWorkers') ?: 0
+    ['world', 'seed', 'radius', 'loadRadius', 'port', 'runSeconds', 'bake', 'terrainRoot', 'runsDir'].each { name ->
+        if (project.hasProperty(name)) {
+            args "--${name}=${project.property(name)}"
+        }
+    }
+}
+
+publishing {
+    publications {
+        mavenJava(MavenPublication) {
+            from components.java
+        }
+    }
+    repositories {
+        maven {
+            url "file://${project.projectDir}/mcmodsrepo"
+        }
+    }
+}
