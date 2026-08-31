@@ -1,0 +1,15 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "package": "com.verr1.simlib.forge.mixin.client",
+  "compatibilityLevel": "JAVA_17",
+  "client": [
+    "CameraAccess",
+    "CameraSetupMixin",
+    "GameRendererHandMixin",
+    "LevelRendererRiddenEntityMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
