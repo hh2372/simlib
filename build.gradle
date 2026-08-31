@@ -1,0 +1,48 @@
+plugins {
+    id 'net.minecraftforge.gradle' version '[6.0,6.2)' apply false
+    id 'net.neoforged.moddev' version '2.0.140' apply false
+}
+
+allprojects {
+    group = mod_group_id
+    version = mod_version
+
+    repositories {
+        maven {
+            name = 'NeoForge'
+            url = 'https://maven.neoforged.net/releases'
+            content {
+                includeGroupByRegex 'net\\.neoforged(\\..*)?'
+            }
+        }
+        maven {
+            name = 'MinecraftForge'
+            url = 'https://maven.minecraftforge.net'
+            content {
+                excludeGroupByRegex 'net\\.neoforged(\\..*)?'
+            }
+        }
+        maven { url = 'https://maven.parchmentmc.org' }
+        maven { url = 'https://maven.tterrag.com/' }
+        maven { url = 'https://modmaven.dev/' }
+        maven { url = 'https://maven.ithundxr.dev/mirror' }
+        maven { url = 'https://cursemaven.com' }
+        maven { url = 'https://thedarkcolour.github.io/KotlinForForge/' }
+        maven { url = 'https://maven.valkyrienskies.org/' }
+        maven { url = 'https://maven.fabricmc.net/' }
+        maven { url = 'https://api.modrinth.com/maven' }
+        maven { url = 'https://maven.saps.dev/minecraft' }
+        maven { url = 'https://maven.bawnorton.com/releases' }
+        maven { url = 'https://maven.realrobotix.me/master/' }
+        maven { url = 'https://maven.blamejared.com' }
+        maven { url = 'https://maven.squiddev.cc' }
+        maven { url = 'https://maven.firstdark.dev/snapshots' }
+        flatDir { dirs "${rootDir}/../cmd/libs" }
+        gradlePluginPortal()
+        mavenCentral()
+    }
+
+    tasks.withType(JavaCompile).configureEach {
+        options.encoding = 'UTF-8'
+    }
+}

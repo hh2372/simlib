@@ -1,0 +1,20 @@
+.gradle/
+.gradle-home/
+.tmp/
+build/
+run/
+run-data/
+out/
+radar-dump-*.json
+*.ipr
+*.iws
+*.iml
+/.idea/
+/.vscode/
+**/src/generated/
+**/mcmodsrepo/
+# core test runtime terrain store output
+core/simlib-lod/
+
+# release repo extras
+/dist/

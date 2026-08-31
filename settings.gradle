@@ -1,0 +1,39 @@
+pluginManagement {
+    repositories {
+        gradlePluginPortal()
+        mavenCentral()
+        maven {
+            name = 'NeoForge'
+            url = 'https://maven.neoforged.net/releases'
+            content {
+                includeGroupByRegex 'net\\.neoforged(\\..*)?'
+            }
+        }
+        maven {
+            name = 'MinecraftForge'
+            url = 'https://maven.minecraftforge.net/'
+            content {
+                excludeGroupByRegex 'net\\.neoforged(\\..*)?'
+            }
+        }
+        maven {
+            name = 'ParchmentMC'
+            url = 'https://maven.parchmentmc.org'
+        }
+        maven { url = 'https://maven.tterrag.com/' }
+        maven { url = 'https://modmaven.dev/' }
+        maven { url = 'https://maven.ithundxr.dev/mirror' }
+        maven { url = 'https://maven.fabricmc.net/' }
+        maven { url = 'https://maven.saps.dev/minecraft' }
+    }
+}
+
+plugins {
+    id 'org.gradle.toolchains.foojay-resolver-convention' version '0.8.0'
+}
+
+rootProject.name = 'simlib'
+
+include 'core'
+include 'forge-1.20.1'
+include 'neoforge-1.21.1'
