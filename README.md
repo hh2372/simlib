@@ -19,6 +19,13 @@ SimLib 是一个以 **LOD 世界镜像与传感器仿真** 为骨干的 Java 引
 ```powershell
 .\gradlew.bat :core:test
 .\gradlew.bat :forge-1.20.1:compileJava :neoforge-1.21.1:compileJava
+.\gradlew.bat :core:runLodWebPreview 
 ```
 
 构建与测试需在 Windows 侧执行 `gradlew.bat`（其他 shell 环境经 `cmd.exe` 或 `powershell.exe` 调用，见概览 §14）。
+
+娱乐的小玩意，不保证100%仿真，仅体现个人理解。
+
+## License
+
+GPL-3.0，见 [LICENSE](LICENSE)。
