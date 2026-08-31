@@ -1,0 +1,139 @@
+plugins {
+    id 'java-library'
+    id 'eclipse'
+    id 'idea'
+    id 'maven-publish'
+    id 'net.neoforged.moddev'
+}
+
+base {
+    archivesName = "${mod_id}-neoforge-${neoforge_minecraft_version}"
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+neoForge {
+    version = neoforge_version
+
+    parchment {
+        mappingsVersion = neoforge_parchment_version
+        minecraftVersion = neoforge_parchment_mc_version
+    }
+
+    runs {
+        client {
+            client()
+            jvmArguments.addAll '-XX:+IgnoreUnrecognizedVMOptions', '-XX:+AllowEnhancedClassRedefinition'
+        }
+        server {
+            server()
+            jvmArguments.addAll '-XX:+IgnoreUnrecognizedVMOptions', '-XX:+AllowEnhancedClassRedefinition'
+        }
+        data {
+            data()
+            jvmArguments.addAll '-XX:+IgnoreUnrecognizedVMOptions', '-XX:+AllowEnhancedClassRedefinition'
+            programArguments.addAll '--mod', mod_id, '--all',
+                    '--output', file('src/generated/resources/').getAbsolutePath(),
+                    '--existing', file('src/main/resources/').getAbsolutePath()
+        }
+    }
+
+    mods {
+        "${mod_id}" {
+            sourceSet sourceSets.main
+        }
+    }
+}
+
+sourceSets {
+    main {
+        java {
+            srcDir project(':core').file('src/main/java')
+        }
+        resources {
+            srcDir project(':core').file('src/main/resources')
+            srcDir 'src/generated/resources'
+        }
+    }
+}
+
+// Sable (NeoForge Valkyrien Skies successor) ship import. The sable-common artifact is built
+// locally from E:/mod/sable-main (`gradlew :common:jar :common:publishToMavenLocal`); the
+// companion math library comes from ryanhcode's maven. Both are compileOnly: at runtime the
+// classes are provided by the installed Sable mod, and SableBridge stays inert without it.
+repositories {
+    mavenLocal()
+    maven {
+        name = 'RyanHCode'
+        url = 'https://maven.ryanhcode.dev/releases'
+        content {
+            includeGroupByRegex 'dev\\.ryanhcode(\\..*)?'
+        }
+    }
+}
+
+dependencies {
+    compileOnly("dev.ryanhcode.sable:sable-common-${neoforge_minecraft_version}:${sable_version}") {
+        transitive = false
+    }
+    compileOnly("dev.ryanhcode.sable-companion:sable-companion-common-${neoforge_minecraft_version}:${sable_companion_version}") {
+        transitive = false
+    }
+}
+
+def replaceProperties = [
+        minecraft_version_range: neoforge_minecraft_version_range,
+        neo_version_range      : neoforge_version_range,
+        loader_version_range   : neoforge_loader_version_range,
+        mod_id                 : mod_id,
+        mod_name               : mod_name,
+        mod_license            : mod_license,
+        mod_version            : mod_version,
+        mod_authors            : mod_authors,
+        mod_description        : mod_description,
+]
+
+tasks.named('processResources', ProcessResources).configure {
+    inputs.properties replaceProperties
+    filesMatching(['META-INF/neoforge.mods.toml', 'pack.mcmeta']) {
+        expand replaceProperties + [project: project]
+    }
+    doLast {
+        def viewerAsset = layout.buildDirectory.file(
+                'resources/main/simlib-viewer/terrain-streaming.js').get().asFile
+        if (!viewerAsset.isFile()) {
+            throw new GradleException("Missing packaged viewer asset: ${viewerAsset}")
+        }
+    }
+}
+
+tasks.named('jar', Jar).configure {
+    manifest {
+        attributes([
+                'Specification-Title'     : mod_id,
+                'Specification-Vendor'    : mod_authors,
+                'Specification-Version'   : '1',
+                'Implementation-Title'    : project.name,
+                'Implementation-Version'  : project.jar.archiveVersion,
+                'Implementation-Vendor'   : mod_authors,
+                'Implementation-Timestamp': new Date().format("yyyy-MM-dd'T'HH:mm:ssZ")
+        ])
+    }
+}
+
+publishing {
+    publications {
+        mavenJava(MavenPublication) {
+            artifact jar
+        }
+    }
+    repositories {
+        maven {
+            url "file://${project.projectDir}/mcmodsrepo"
+        }
+    }
+}
