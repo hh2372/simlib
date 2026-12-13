@@ -40,6 +40,8 @@ public record PropagationSurfaceHit(
         return new PropagationSurfaceHit(PropagationHit.miss(rayId), null, null, Double.NaN);
     }
 
+    public boolean terrainComplete() { return hit.terrainComplete(); }
+
     public boolean blocked() {
         return hit.blocked();
     }

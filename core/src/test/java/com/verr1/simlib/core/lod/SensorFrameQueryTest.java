@@ -59,6 +59,9 @@ class SensorFrameQueryTest {
         LodWorld staticWorld = new LodWorld("static-frame", 4.0, () -> {});
         staticWorld.putPhysicalEntity(hotBody("target", Vec3d.ZERO));
         LodWorld movingWorld = new LodWorld("moving-frame", 4.0, () -> {});
+        // Isolate delivery-time prediction from the wall-clock delay while the static
+        // reference image warms up; capture extrapolation has its own regression tests.
+        movingWorld.setPoseExtrapolationCapNanosForSimulation(0);
         movingWorld.putPhysicalEntity(hotBody("target", new Vec3d(1_000.0, 0.0, 0.0)));
 
         IrSeekerFrameResult staticFrame = staticWorld.queryIrSeekerFrame(irQuery("static-ir"));

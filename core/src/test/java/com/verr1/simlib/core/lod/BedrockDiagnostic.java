@@ -9,7 +9,7 @@ import java.util.List;
 
 public final class BedrockDiagnostic {
     public static void main(String[] args) {
-        String regionDir = args.length > 0 ? args[0] : "e:/mod/modsself/run/saves/新的世界/region";
+        String regionDir = args.length > 0 ? args[0] : "region";
         int chunkX = args.length > 1 ? Integer.parseInt(args[1]) : 0;
         int chunkZ = args.length > 2 ? Integer.parseInt(args[2]) : 0;
         int checkCellY = args.length > 3 ? Integer.parseInt(args[3]) : -16;

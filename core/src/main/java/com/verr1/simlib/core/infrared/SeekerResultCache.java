@@ -13,7 +13,7 @@ import java.util.concurrent.ConcurrentMap;
  * Per-seeker contact memo for {@link SeekerSearch}. Entries are indexed by
  * (worldId, seekerId) scope so a query only scans its own seeker's targets instead of the
  * whole table, and both the scope count and the per-scope target count are hard-bounded
- * (oldest-tick eviction) so long-lived worlds with rotating seeker ids (e.g. HUD players)
+ * (oldest-tick eviction) so long-lived worlds with rotating seeker ids
  * cannot grow this cache without limit.
  */
 public final class SeekerResultCache {
@@ -48,7 +48,7 @@ public final class SeekerResultCache {
                     || entry.dynamicVersion != dynamicVersion
                     || !near(entry.origin, query.origin())
                     || dot(normalize(entry.forward), normalize(query.forward())) < 0.9999
-                    // Query-sensitivity match (2026-08-21): contacts cached under a
+                    // Query-sensitivity match: contacts cached under a
                     // different SNR gate / cone / range must not leak into this query —
                     // an ungated snapshot would otherwise surface sub-noise targets to a
                     // sensitivity-limited seeker (and vice versa).

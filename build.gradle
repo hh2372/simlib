@@ -8,6 +8,10 @@ allprojects {
     version = mod_version
 
     repositories {
+        exclusiveContent {
+            forRepository { mavenCentral() }
+            filter { includeGroup 'com.github.luben' }
+        }
         maven {
             name = 'NeoForge'
             url = 'https://maven.neoforged.net/releases'
@@ -37,12 +41,33 @@ allprojects {
         maven { url = 'https://maven.blamejared.com' }
         maven { url = 'https://maven.squiddev.cc' }
         maven { url = 'https://maven.firstdark.dev/snapshots' }
-        flatDir { dirs "${rootDir}/../cmd/libs" }
         gradlePluginPortal()
         mavenCentral()
     }
 
     tasks.withType(JavaCompile).configureEach {
         options.encoding = 'UTF-8'
+    }
+}
+
+subprojects {
+    plugins.withId('java') {
+        configurations.create('terrainCodec')
+        configurations.implementation.extendsFrom(configurations.terrainCodec)
+        dependencies.add('terrainCodec', 'com.github.luben:zstd-jni:1.5.6-9')
+        tasks.register('verifyTerrainJar', JavaExec) {
+            group = 'verification'
+            dependsOn tasks.named('jar')
+            if (project.name == 'forge-1.20.1') dependsOn 'reobfJar'
+            javaLauncher = javaToolchains.launcherFor(java.toolchain)
+            classpath = files(tasks.named('jar', Jar).flatMap { it.archiveFile })
+            mainClass = 'com.verr1.simlib.core.world.TerrainStorageBenchmark'
+            args '--verify-codec'
+        }
+        tasks.named('jar', Jar) {
+            from({ configurations.terrainCodec.collect { zipTree(it) } }) {
+                exclude 'META-INF/MANIFEST.MF', 'META-INF/versions/**', 'module-info.class'
+            }
+        }
     }
 }

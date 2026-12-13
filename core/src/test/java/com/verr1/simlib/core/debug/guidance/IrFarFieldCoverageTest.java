@@ -29,7 +29,7 @@ class IrFarFieldCoverageTest {
 
     @Test
     void seekerLocksClearLineOfSightShipAtLongRange() {
-        // The sensitivity-floor fix (2026-08-17): with terrain contrast structurally
+        // The sensitivity-floor fix: with terrain contrast structurally
         // zero, the old background+8K physical gate only suppressed genuine distant
         // targets. A clear-LOS block ship at 2.4 km must now lock through the full
         // LodIrSeeker chain, not just deposit contrast.

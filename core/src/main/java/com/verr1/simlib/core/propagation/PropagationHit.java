@@ -10,8 +10,13 @@ public record PropagationHit(
         OccluderType occluderType,
         String occluderId,
         double hitDistance,
-        Vec3d hitPosition
+        Vec3d hitPosition,
+        boolean terrainComplete
 ) {
+    public PropagationHit(String rayId, OccluderType occluderType, String occluderId, double hitDistance, Vec3d hitPosition) {
+        this(rayId, occluderType, occluderId, hitDistance, hitPosition, true);
+    }
+
     public PropagationHit {
         Objects.requireNonNull(rayId, "rayId");
         Objects.requireNonNull(occluderType, "occluderType");

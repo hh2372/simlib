@@ -152,10 +152,11 @@ public final class IrSeekerFrameQueryEngine {
     public static IrSeekerFrameResult query(
             IrSeekerFrameQuery query,
             SignalTargetIndex targetIndex,
-            GeometryPropagationService propagation,
+            GeometryPropagationService sharedPropagation,
             IrLatencyCompensation compensation,
             IrProbeCloudCache probeClouds
     ) {
+        GeometryPropagationService propagation = sharedPropagation.queryScope();
         IrSeekerFrameQuery effectiveQuery = compensation.predict(query);
         long phaseStart = System.nanoTime();
         if (DEBUG_TIMING) {
@@ -178,16 +179,21 @@ public final class IrSeekerFrameQueryEngine {
                 effectiveQuery, frame, selection.accepted(), probeClouds
         );
         List<PropagationRay> propagationRays = pixelRays.stream().map(PixelRay::ray).toList();
+        IrRayDiagnostics.FrameTrace rayTrace = IrRayDiagnostics.begin(propagationRays);
         debugTiming("pixel-rays", phaseStart);
         phaseStart = System.nanoTime();
-        List<PropagationSurfaceHit> occlusionHits = propagation.traceSurfaceBatch(propagationRays);
+        List<PropagationSurfaceHit> occlusionHits = propagation.traceSurfaceBatch(
+                propagationRays, rayTrace == null ? null : rayTrace.elapsedNanos);
         debugTiming("occlusion-batch", phaseStart);
         phaseStart = System.nanoTime();
         List<PropagationSurfaceHit> backgroundHits = traceBackgroundThroughProxyShells(
                 propagation, propagationRays, occlusionHits,
                 mappedSurfaceEntities(selection.accepted()),
-                rawSurfaceEntities(selection.accepted())
+                rawSurfaceEntities(selection.accepted()), rayTrace
         );
+        if (rayTrace != null) {
+            rayTrace.finish(occlusionHits, backgroundHits);
+        }
         debugTiming("background-passes", phaseStart);
         phaseStart = System.nanoTime();
         for (int index = 0; index < pixelRays.size(); index++) {
@@ -274,7 +280,7 @@ public final class IrSeekerFrameQueryEngine {
                         coverage,
                         coverage,
                         pixelRays.size(),
-                        effectiveQuery.maxOcclusionRays()
+                        effectiveQuery.maxOcclusionRays(), propagation.terrainComplete()
                 )
         );
     }
@@ -363,7 +369,8 @@ public final class IrSeekerFrameQueryEngine {
             List<PropagationRay> rays,
             List<PropagationSurfaceHit> hits,
             java.util.Set<String> mappedSurfaceIds,
-            java.util.Set<String> rawSurfaceIds
+            java.util.Set<String> rawSurfaceIds,
+            IrRayDiagnostics.FrameTrace rayTrace
     ) {
         List<PropagationSurfaceHit> resolved = null;
         List<PropagationRay> currentRays = null;
@@ -406,7 +413,11 @@ public final class IrSeekerFrameQueryEngine {
                 resolved = new ArrayList<>(hits);
                 currentRays = new ArrayList<>(rays);
             }
-            List<PropagationSurfaceHit> retried = propagation.traceSurfaceBatch(retryRays);
+            long[] retryNanos = rayTrace == null ? null : new long[retryRays.size()];
+            List<PropagationSurfaceHit> retried = propagation.traceSurfaceBatch(retryRays, retryNanos);
+            if (rayTrace != null) {
+                rayTrace.addRetries(retryIndices, retryNanos);
+            }
             for (int k = 0; k < retried.size(); k++) {
                 resolved.set(retryIndices.get(k), retried.get(k));
                 currentRays.set(retryIndices.get(k), retryRays.get(k));

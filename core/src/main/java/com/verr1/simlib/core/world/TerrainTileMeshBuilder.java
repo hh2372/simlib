@@ -2,6 +2,7 @@ package com.verr1.simlib.core.world;
 
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -64,6 +65,13 @@ public final class TerrainTileMeshBuilder {
         Map<FaceGroupKey, List<UnitFace>> groups = visibleFaces(
                 occupied, minVoxelX, maxVoxelX, minVoxelZ, maxVoxelZ);
 
+        return emit(groups,tileX,tileZ,tileChunks,lodStep,terrainVersion,contentVersion,
+                minSubcellX,minSubcellZ,TerrainTileMesh.POSITION_SCALE);
+    }
+
+    private static TerrainTileMesh emit(Map<FaceGroupKey,List<UnitFace>> groups, int tileX, int tileZ,
+            int tileChunks, int lodStep, long terrainVersion, long contentVersion,
+            int minSubcellX, int minSubcellZ, float scale) {
         ShortWriter positions = new ShortWriter();
         ByteArrayOutputStream colors = new ByteArrayOutputStream();
         IntWriter indices = new IntWriter();
@@ -100,8 +108,8 @@ public final class TerrainTileMeshBuilder {
             }
         }
 
-        float meshMinY = minY == Integer.MAX_VALUE ? 0.0f : minY * TerrainTileMesh.POSITION_SCALE;
-        float meshMaxY = maxY == Integer.MIN_VALUE ? 0.0f : maxY * TerrainTileMesh.POSITION_SCALE;
+        float meshMinY = minY == Integer.MAX_VALUE ? 0.0f : minY * scale;
+        float meshMaxY = maxY == Integer.MIN_VALUE ? 0.0f : maxY * scale;
         return new TerrainTileMesh(
                 tileX,
                 tileZ,
@@ -113,7 +121,7 @@ public final class TerrainTileMeshBuilder {
                 colors.toByteArray(),
                 indices.toArray(),
                 meshMinY,
-                meshMaxY
+                meshMaxY, scale
         );
     }
 
@@ -179,28 +187,140 @@ public final class TerrainTileMeshBuilder {
                         voxelX + DX[i], voxelY + DY[i], voxelZ + DZ[i])) {
                     continue;
                 }
-                FaceDir dir = DIRECTIONS[i];
-                int plane = switch (dir) {
-                    case EAST -> voxelX + 1;
-                    case WEST -> voxelX;
-                    case UP -> voxelY + 1;
-                    case DOWN -> voxelY;
-                    case SOUTH -> voxelZ + 1;
-                    case NORTH -> voxelZ;
-                };
-                UnitFace face = switch (dir) {
-                    case UP, DOWN -> new UnitFace(voxelX, voxelZ);
-                    case EAST, WEST -> new UnitFace(voxelZ, voxelY);
-                    case SOUTH, NORTH -> new UnitFace(voxelX, voxelY);
-                };
-                groups.computeIfAbsent(new FaceGroupKey(dir, plane, type), ignored -> new ArrayList<>())
-                        .add(face);
+                addFace(groups,voxelX,voxelY,voxelZ,type,i);
             }
         }
         return groups;
     }
 
+    private static void addFace(Map<FaceGroupKey,List<UnitFace>> groups,int voxelX,int voxelY,int voxelZ,
+            LodTerrainCell.Type type,int i) {
+        FaceDir dir = DIRECTIONS[i];
+        int plane = switch (dir) {
+            case EAST -> voxelX + 1;
+            case WEST -> voxelX;
+            case UP -> voxelY + 1;
+            case DOWN -> voxelY;
+            case SOUTH -> voxelZ + 1;
+            case NORTH -> voxelZ;
+        };
+        UnitFace face = switch (dir) {
+            case UP, DOWN -> new UnitFace(voxelX, voxelZ);
+            case EAST, WEST -> new UnitFace(voxelZ, voxelY);
+            case SOUTH, NORTH -> new UnitFace(voxelX, voxelY);
+        };
+        groups.computeIfAbsent(new FaceGroupKey(dir, plane, type), ignored -> new ArrayList<>())
+                .add(face);
+    }
+
+    // Store only occupied Y slices with a one-voxel halo. Memory depends on tile size,
+    // not the number of buried blocks. Face grouping and greedy merging are shared.
+    static TerrainTileMesh buildPages(TerrainStore store,List<LodTerrainSnapshot.ChunkInfo> sources,
+            int tileX,int tileZ,int tileChunks,int step,long version,long content) {
+        int width=tileChunks*16/step, side=width+2;
+        int ox=tileX*width, oz=tileZ*width;
+        Map<Integer,byte[]> slices=new java.util.TreeMap<>();
+        java.util.function.IntFunction<TerrainChunkData> chunks;
+        try { chunks = store.tileSources(sources); }
+        catch (java.io.IOException ex) { throw new java.io.UncheckedIOException(ex); }
+        for (int source = 0; source < sources.size(); source++) {
+            var info = sources.get(source);
+            TerrainChunkData chunk = chunks.apply(source);
+            if (chunk==null) continue;
+            for (int sy=0;sy<chunk.sections.length;sy++) {
+                TerrainSection section=chunk.sections[sy];
+                if (section.empty()) continue;
+                int stride=section.full() && section.uniform()>0 ? Math.min(step,16) : Math.min(step,4);
+                for (int y=0;y<16;y+=stride) {
+                    int vy=Math.floorDiv((chunk.base+sy)*16+y,step);
+                    byte[] slice=slices.computeIfAbsent(vy, k -> new byte[side*side]);
+                    if (step == 1) {
+                        int left = info.chunkX() * 16 - ox + 1, top = info.chunkZ() * 16 - oz + 1;
+                        int x0 = Math.max(0, -left), x1 = Math.min(16, side - left);
+                        for (int z = Math.max(0, -top); z < Math.min(16, side - top); z++) {
+                            int row = (top + z) * side + left;
+                            if (section.uniform() > 0) {
+                                java.util.Arrays.fill(slice, row + x0, row + x1, (byte) section.uniform());
+                            } else {
+                                int bits = section.row(y, z, true) & ((1 << x1) - (1 << x0));
+                                for (; bits != 0; bits &= bits - 1) {
+                                    int x = Integer.numberOfTrailingZeros(bits);
+                                    slice[row + x] = (byte) section.material(x, y, z);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    for (int z=0;z<16;z+=stride) {
+                        int vz=Math.floorDiv(info.chunkZ()*16+z,step)-oz+1;
+                        if (vz<0 || vz>=side) continue;
+                        for (int x=0;x<16;x+=stride) {
+                            int vx=Math.floorDiv(info.chunkX()*16+x,step)-ox+1;
+                            if (vx<0 || vx>=side) continue;
+                            long mask=section.mask(TerrainSection.brick(x,y,z));
+                            if (stride == 2) mask &= 0x00330033L << TerrainSection.bit(x,y,z);
+                            if (mask==0) continue;
+                            int bit=63-Long.numberOfLeadingZeros(mask);
+                            int material=section.material((x&12)+(bit&3),(y&12)+(bit>>4),(z&12)+((bit>>2)&3));
+                            slice[vz*side+vx]=(byte)material;
+                        }
+                    }
+                }
+            }
+        }
+        Map<FaceGroupKey,List<UnitFace>> groups=new LinkedHashMap<>();
+        byte[] empty=new byte[side*side];
+        for (var entry:slices.entrySet()) {
+            int y=entry.getKey();
+            byte[] layer=entry.getValue(), up=slices.getOrDefault(y+1,empty), down=slices.getOrDefault(y-1,empty);
+            for (int z=1;z<=width;z++) for (int x=1;x<=width;x++) {
+                int j=z*side+x;
+                if (layer[j] == 0 || layer[j-1] != 0 && layer[j+1] != 0
+                        && layer[j-side] != 0 && layer[j+side] != 0 && up[j] != 0 && down[j] != 0) continue;
+                var type=switch(layer[j]) {
+                    case 2 -> LodTerrainCell.Type.CANOPY;
+                    case 3 -> LodTerrainCell.Type.FLUID;
+                    default -> up[j]==0 ? LodTerrainCell.Type.SURFACE : LodTerrainCell.Type.SOLID;
+                };
+                for (int i=0;i<6;i++) {
+                    byte[] neighbor=i==2 ? up : i==3 ? down : layer;
+                    if (neighbor[j+DX[i]+DZ[i]*side]==0)
+                        addFace(groups,ox+x-1,y,oz+z-1,type,i);
+                }
+            }
+        }
+        return emit(groups,tileX,tileZ,tileChunks,step,version,content,ox*step,oz*step,1f);
+    }
+
     private static List<Rect> merge(List<UnitFace> units) {
+        // A clear sentinel bit ends every row. nextSetBit preserves the previous
+        // (v,u) greedy order without sorting or boxing each face in a hash table.
+        int minU = Integer.MAX_VALUE, minV = Integer.MAX_VALUE;
+        int maxU = Integer.MIN_VALUE, maxV = Integer.MIN_VALUE;
+        for (UnitFace unit : units) {
+            minU = Math.min(minU, unit.u);
+            minV = Math.min(minV, unit.v);
+            maxU = Math.max(maxU, unit.u);
+            maxV = Math.max(maxV, unit.v);
+        }
+        long stride = (long) maxU - minU + 2, rows = (long) maxV - minV + 1;
+        if (stride > 0 && rows > 0 && stride <= 65536 && stride * rows <= 4194304) {
+            int pitch = (int) stride;
+            BitSet remaining = new BitSet((int) (stride * rows));
+            for (UnitFace unit : units) remaining.set((unit.v - minV) * pitch + unit.u - minU);
+            List<Rect> rectangles = new ArrayList<>();
+            for (int start = remaining.nextSetBit(0); start >= 0; start = remaining.nextSetBit(start)) {
+                int width = remaining.nextClearBit(start) - start;
+                int height = 0;
+                for (int row = start; remaining.nextClearBit(row) >= row + width; row += pitch) {
+                    remaining.clear(row, row + width);
+                    height++;
+                }
+                rectangles.add(new Rect(minU + start % pitch, minV + start / pitch, width, height));
+            }
+            return rectangles;
+        }
+        // Extremely sparse, unbounded legacy inputs.
         units.sort(Comparator.comparingInt(UnitFace::v).thenComparingInt(UnitFace::u));
         Set<Long> remaining = new LinkedHashSet<>(units.size() * 2);
         for (UnitFace face : units) {

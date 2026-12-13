@@ -12,8 +12,7 @@ import java.util.Objects;
  * <p>Targets are projected once, in core, from the processed detections and their surviving
  * extent cells. The result is a per-frame {@link RadarTargetSpan} list: an independent display
  * element that is not part of the PPI afterglow, carries no temporal history, and vanishes as
- * soon as the target is no longer detected. The web viewer and the game HUD both consume this
- * list and only map it to pixels.</p>
+ * soon as the target is no longer detected. The web viewer maps this list to pixels.</p>
  *
  * <p>The drawn extent of a target is its <em>whole-hull outline</em>
  * ({@link RadarEcho#hullExtent()}), measured by the query engine from the target's full

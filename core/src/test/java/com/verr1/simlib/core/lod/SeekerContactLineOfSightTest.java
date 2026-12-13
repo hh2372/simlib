@@ -24,7 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Contact-level line of sight (2026-08-21): every produced SeekerContact carries the unit
+ * Contact-level line of sight: every produced SeekerContact carries the unit
  * vector seeker→target and its signed azimuth/elevation in the radar-side attitude
  * convention, so downstream seekers stop re-deriving sight lines from snapshots.
  */

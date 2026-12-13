@@ -8,6 +8,8 @@ public record OcclusionBatchResult(
         long worldVersion,
         long terrainVersion
 ) {
+    public boolean terrainComplete() { return results.stream().allMatch(OcclusionRayResult::terrainComplete); }
+
     public OcclusionBatchResult {
         results = List.copyOf(Objects.requireNonNull(results, "results"));
     }

@@ -2,7 +2,6 @@ package com.verr1.simlib.forge;
 
 import com.mojang.brigadier.Command;
 import com.mojang.brigadier.context.CommandContext;
-import com.verr1.simlib.forge.hud.SimlibHudRenderer;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
@@ -29,9 +28,8 @@ public final class SimlibClientCommands {
         event.getDispatcher().register(Commands.literal("simlibtick")
                 .executes(context -> {
                     String line = String.format(
-                            "simlibtick: 服务端工作=%s，HUD=%s（用法：simlibtick on|off）",
-                            SimlibForgeMod.serverWorkEnabled ? "开" : "关",
-                            SimlibHudRenderer.hudEnabled ? "开" : "关");
+                            "simlibtick: 服务端工作=%s（用法：simlibtick on|off）",
+                            SimlibForgeMod.serverWorkEnabled ? "开" : "关");
                     context.getSource().sendSuccess(() -> Component.literal(line), false);
                     return Command.SINGLE_SUCCESS;
                 })

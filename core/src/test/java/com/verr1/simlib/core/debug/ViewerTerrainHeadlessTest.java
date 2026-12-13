@@ -33,8 +33,10 @@ class ViewerTerrainHeadlessTest {
     @TempDir
     Path temporaryDirectory;
 
-    @Test
-    void viewerStreamsAndDrawsTerrainTilesHeadlessly() throws Exception {
+    @Test void viewerStreamsAndDrawsTerrainTilesHeadlessly() throws Exception { runViewer(false); }
+    @Test void viewerStreamsVoxelTilesHeadlessly() throws Exception { runViewer(true); }
+
+    private void runViewer(boolean voxels) throws Exception {
         Process driver = null;
         try {
             Process which = new ProcessBuilder("node", "--version")
@@ -56,7 +58,20 @@ class ViewerTerrainHeadlessTest {
                     chunks.add(chunk(cx, cz));
                 }
             }
-            lodServer.engine().world("minecraft_overworld").loadTerrainChunks(chunks);
+            // A second visit sees both the empty placeholder and the real dimension.
+            lodServer.engine().world("main");
+            // Distant descriptors make refining only after full coverage observable.
+            for (int i = 0; i < 24; i++) chunks.add(chunk(512 + i * 8, 0));
+            if (voxels) {
+                var store=lodServer.engine().openTerrain("minecraft_overworld",null);
+                var layer=new byte[4096];
+                java.util.Arrays.fill(layer,0,256,(byte)1);
+                var section=new com.verr1.simlib.core.world.LodTerrainSnapshot.Section(4,layer);
+                for (var chunk:chunks) lodServer.engine().putTerrainChunkSnapshot(
+                        new com.verr1.simlib.core.world.LodTerrainSnapshot.Chunk("minecraft_overworld",
+                                chunk.chunkX(),chunk.chunkZ(),64,80,List.of(section)));
+                store.flushWrites();
+            } else lodServer.engine().world("minecraft_overworld").loadTerrainChunks(chunks);
             // In-game the world carries player markers; the viewer must spawn the camera at
             // the player (not world origin) so the 3D view looks at the loaded terrain.
             lodServer.engine().world("minecraft_overworld").putPlayerMarker(
@@ -93,11 +108,12 @@ class ViewerTerrainHeadlessTest {
                 assertTrue(done, "driver timed out");
                 assertTrue(output.contains("MANIFEST_OK tiles>0: true"),
                         "manifest must expose tiles, output:\n" + output);
+                assertTrue(output.contains("STARTUP_OK: true"), "world choice and near-first streaming:\n" + output);
                 assertTrue(output.contains("DRAWS>0: true"),
                         "WebGL stub must record drawElements calls, output:\n" + output);
                 assertTrue(output.contains("ENTITY_DRAWS>0: true"),
                         "WebGL stub must record entity drawArrays calls (persistent VBO path), output:\n" + output);
-                // Stale coarse-layer regression (2026-08-29): when a tile refines from the
+                // Stale coarse-layer regression: when a tile refines from the
                 // coarse mega bucket into a fine resident, the bucket's merged GPU buffers
                 // must be rebuilt without it. The old code called rebuildFarBucket without
                 // setting bucket.dirty, which silently no-op'd and left the coarse copy on
@@ -123,7 +139,13 @@ class ViewerTerrainHeadlessTest {
 
                 const [host, port] = process.argv[2].split(':');
                 const base = 'http://' + host + ':' + port + '/';
-                const simlibNativeFetch = globalThis.fetch;
+                const nativeFetch = globalThis.fetch;
+                const tiles = [];
+                const simlibNativeFetch = (input, init) => {
+                  const url = new URL(input, base);
+                  if (url.pathname === '/api/terrain/tile') tiles.push(url.searchParams);
+                  return nativeFetch(input, init);
+                };
 
                 const glCalls = { bufferData: 0, drawElements: 0, drawnIndices: 0, programs: 0 };
                 function makeGlContext() {
@@ -302,7 +324,8 @@ class ViewerTerrainHeadlessTest {
                       + "    buckets: Array.from(stream.farBuckets.values()).map(function (b) {"
                       + "      return { k: b.key, tiles: b.tiles.size, buf: !!b.vertexBuffer, dirty: b.dirty,"
                       + "        cx: b.centerX, cy: b.centerY, cz: b.centerZ, r: b.radius, idx: b.indexCountTotal }; }),"
-                      + "    manifest: !!stream.manifest, queue: stream.queue.length,"
+                      + "    full: stream.manifest && !stream.manifest.partial && stream.descriptors.size === 28,"
+                      + "    firstDraw: stream.firstDraw, manifest: !!stream.manifest, queue: stream.queue.length,"
                       + "    inFlight: stream.inFlight.size, active: stream.activeFetches };"
                       + "};");
                 const combined = scripts.join('\\n;\\n') + '\\n;\\n' + streaming;
@@ -312,12 +335,7 @@ class ViewerTerrainHeadlessTest {
                   console.log('VIEWER_SCRIPT_ERROR:', err && (err.stack || err.message));
                 }
 
-                // Simulate the auto world switch the viewer performs when /api/worlds lists
-                // an active world (the 2026-08-21 default-world fix): set the input and fire
-                // the change event exactly like refreshWorldList does.
-                const worldEl = makeElement('world');
-                worldEl.value = 'minecraft_overworld';
-                worldEl.dispatchEvent(new Event('change'));
+                // Leave selection to the real /api/worlds response.
 
                 // Drive frames until the stream settles (queue drained, nothing in flight)
                 // so the stale/mixed bucket assertions run after refinement has finished.
@@ -327,12 +345,16 @@ class ViewerTerrainHeadlessTest {
                   await new Promise((resolve) => setTimeout(resolve, 500));
                   try {
                     dump = globalThis.__streamDump && globalThis.__streamDump();
-                    if (dump && dump.manifest && dump.queue === 0 && dump.inFlight === 0 && dump.pending === 0
+                    if (dump && dump.full && dump.queue === 0 && dump.inFlight === 0 && dump.pending === 0
                         && dump.resident >= 4) break;
                   } catch (ignored) {}
                 }
 
                 const status = makeElement('status').textContent;
+                const firstFine = tiles.findIndex(q => q.get('lod') === '0');
+                console.log('STARTUP_OK:', !!dump && !!dump.full && Number.isFinite(dump.firstDraw)
+                  && makeElement('world').value === 'minecraft_overworld'
+                  && firstFine > 0 && firstFine < 28 && tiles[0].get('x') === '0' && tiles[0].get('z') === '0');
                 console.log('STATUS:', status);
                 console.log('GL_CALLS:', JSON.stringify(glCalls));
                 console.log('MANIFEST_OK tiles>0:', /terrain=[1-9]/.test(status) || /terrain=0\\/(?!0)/.test(status));

@@ -25,8 +25,14 @@ public final class SableBridge {
     private SableBridge() {
     }
 
+    public static boolean isSubLevel(Level level,BlockPos pos) {
+        return hooks().isSubLevel(level,pos);
+    }
+
     private interface Hooks {
-        void tick(MinecraftServer server);
+        default boolean isSubLevel(Level level,BlockPos pos) { return false; }
+
+        long tick(MinecraftServer server, long budgetNanos);
 
         void onBlockStateChanged(Level level, BlockPos pos, BlockState previousState, BlockState newState);
 
@@ -70,7 +76,11 @@ public final class SableBridge {
     }
 
     public static void tick(MinecraftServer server) {
-        hooks().tick(server);
+        tick(server, 500_000L);
+    }
+
+    public static long tick(MinecraftServer server, long budgetNanos) {
+        return hooks().tick(server, budgetNanos);
     }
 
     public static void onBlockStateChanged(Level level, BlockPos pos, BlockState previousState, BlockState newState) {
@@ -103,9 +113,13 @@ public final class SableBridge {
 
     /** Delegate bound to {@link SableShipSurfaceTracker}; only loaded when Sable is present. */
     private static final class SableHooks implements Hooks {
+        @Override public boolean isSubLevel(Level level,BlockPos pos) {
+            return dev.ryanhcode.sable.Sable.HELPER.getContaining(level,pos)!=null;
+        }
+
         @Override
-        public void tick(MinecraftServer server) {
-            SableShipSurfaceTracker.tick(server);
+        public long tick(MinecraftServer server, long budgetNanos) {
+            return SableShipSurfaceTracker.tick(server, budgetNanos);
         }
 
         @Override
@@ -114,6 +128,8 @@ public final class SableBridge {
                     dev.ryanhcode.sable.Sable.HELPER.getContaining(level, pos);
             if (subLevel != null) {
                 SableShipSurfaceTracker.onSableBlockStateChanged(level, pos, previousState, newState, subLevel);
+            } else {
+                SimlibNeoForgeMod.onTerrainBlockChanged(level, pos);
             }
         }
 
@@ -150,11 +166,13 @@ public final class SableBridge {
 
     private static final class NoopHooks implements Hooks {
         @Override
-        public void tick(MinecraftServer server) {
+        public long tick(MinecraftServer server, long budgetNanos) {
+            return 0;
         }
 
         @Override
         public void onBlockStateChanged(Level level, BlockPos pos, BlockState previousState, BlockState newState) {
+            SimlibNeoForgeMod.onTerrainBlockChanged(level, pos);
         }
 
         @Override

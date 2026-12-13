@@ -73,7 +73,7 @@ public final class CandidateProvider {
         if (!lockedPriority && cosAngle < Math.cos(query.halfAngleRadians() + angularRadius)) {
             return null;
         }
-        // Detector physics gate (2026-08-21): candidates below the noise-floor SNR threshold
+        // Detector physics gate: candidates below the noise-floor SNR threshold
         // never enter the candidate list, so they cannot consume maxCandidates slots or
         // refinement ray budgets. Locked targets are exempt (TRACK keeps a fading target).
         if (!lockedPriority && query.snrGateEnabled()

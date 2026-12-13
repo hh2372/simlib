@@ -9,8 +9,13 @@ public record PropagationPathResult(
         List<PropagationSurfaceHit> surfaceHits,
         double totalTransmission,
         boolean blocked,
-        boolean layerLimitReached
+        boolean layerLimitReached,
+        boolean terrainComplete
 ) {
+    public PropagationPathResult(String rayId, List<PropagationSurfaceHit> hits, double transmission,
+            boolean blocked, boolean limit) {
+        this(rayId,hits,transmission,blocked,limit,hits.stream().allMatch(h -> h.hit().terrainComplete()));
+    }
     public PropagationPathResult {
         Objects.requireNonNull(rayId, "rayId");
         surfaceHits = List.copyOf(Objects.requireNonNull(surfaceHits, "surfaceHits"));

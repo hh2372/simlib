@@ -20,7 +20,7 @@ public final class SectionDiagnostic {
     private static final int SECTOR_BYTES = 4096;
 
     public static void main(String[] args) throws Exception {
-        String regionDir = args.length > 0 ? args[0] : "e:/mod/modsself/run/saves/新的世界/region";
+        String regionDir = args.length > 0 ? args[0] : "region";
         int chunkX = args.length > 1 ? Integer.parseInt(args[1]) : 0;
         int chunkZ = args.length > 2 ? Integer.parseInt(args[2]) : 0;
 

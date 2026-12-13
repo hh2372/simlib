@@ -19,6 +19,18 @@ import java.util.Objects;
  */
 public final class GeometryPropagationService {
     private final HybridTerrainIndex terrainIndex;
+    private volatile boolean incompleteTerrain;
+
+    /** A new quality accumulator, sharing the same immutable geometry. */
+    public GeometryPropagationService queryScope() {
+        return terrainIndex.paged() ? new GeometryPropagationService(terrainIndex,dynamicIndex,worldVersion,
+                terrainVersion,dynamicVersion,sensorMaterials,sensorNoiseSeed) : this;
+    }
+
+    public boolean pagedTerrain() { return terrainIndex.paged(); }
+
+    public boolean terrainComplete() { return !incompleteTerrain; }
+
     private final DynamicOcclusionIndex dynamicIndex;
     private final long worldVersion;
     private final long terrainVersion;
@@ -147,21 +159,21 @@ public final class GeometryPropagationService {
                 best.blocked(),
                 best.occluderType(),
                 best.occluderId(),
-                best.hitDistance()
+                best.hitDistance(), best.terrainComplete()
         );
     }
 
     public PropagationHit traceFirst(PropagationRay ray) {
         OcclusionHit best = traceFirstOcclusion(ray);
         if (!best.blocked()) {
-            return PropagationHit.miss(ray.rayId());
+            return new PropagationHit(ray.rayId(), OccluderType.NONE, null, Double.POSITIVE_INFINITY, null, best.terrainComplete());
         }
         return new PropagationHit(
                 ray.rayId(),
                 best.occluderType(),
                 best.occluderId(),
                 best.hitDistance(),
-                positionAtDistance(ray.origin(), ray.target(), best.hitDistance())
+                positionAtDistance(ray.origin(), ray.target(), best.hitDistance()), best.terrainComplete()
         );
     }
 
@@ -234,7 +246,7 @@ public final class GeometryPropagationService {
             }
         }
         String materialId = hit.occluderType() == OccluderType.TERRAIN
-                ? terrainIndex.surfaceMaterialId(hit.hitPosition())
+                ? terrainIndex.surfaceMaterialId(hit.hitPosition(), rayDirection)
                 : SensorMaterialProfile.DEFAULT_ID;
         SensorMaterialProfile material = sensorMaterials.get(materialId);
         Vec3d normal = includeTerrainNormal && hit.occluderType() == OccluderType.TERRAIN
@@ -252,11 +264,32 @@ public final class GeometryPropagationService {
      * single-ray entry point above.
      */
     public List<PropagationSurfaceHit> traceSurfaceBatch(List<PropagationRay> rays) {
+        return traceSurfaceBatch(rays, null);
+    }
+
+    /**
+     * Optional diagnostic timing in input order. Each entry measures one complete surface
+     * query on its executing thread, excluding dispatch, join and result-list construction.
+     * Concurrent entries overlap in wall time; their sum is not batch latency. Passing null
+     * uses the ordinary path without per-ray clocks. The caller owns the output array.
+     */
+    public List<PropagationSurfaceHit> traceSurfaceBatch(List<PropagationRay> rays, long[] elapsedNanos) {
         Objects.requireNonNull(rays, "rays");
+        if (elapsedNanos != null && elapsedNanos.length != rays.size()) {
+            throw new IllegalArgumentException("timing array must match ray count");
+        }
         return List.copyOf(LodParallelism.mapOrdered(
                 rays,
                 64,
-                (index, ray) -> traceFirstSurface(ray, false)
+                (index, ray) -> {
+                    if (elapsedNanos == null) {
+                        return traceFirstSurface(ray, false);
+                    }
+                    long start = System.nanoTime();
+                    PropagationSurfaceHit hit = traceFirstSurface(ray, false);
+                    elapsedNanos[index] = System.nanoTime() - start;
+                    return hit;
+                }
         ));
     }
 
@@ -269,6 +302,7 @@ public final class GeometryPropagationService {
         Vec3d currentOrigin = ray.origin();
         double transmission = 1.0;
         boolean blocked = false;
+        boolean complete = true;
         for (int layer = 0; layer < limit; layer++) {
             PropagationFilter filter = new PropagationFilter(
                     ignored,
@@ -279,8 +313,9 @@ public final class GeometryPropagationService {
             PropagationSurfaceHit hit = traceFirstSurface(new PropagationRay(
                     ray.rayId() + ":layer:" + layer, currentOrigin, ray.target(), filter
             ));
+            complete &= hit.hit().terrainComplete();
             if (!hit.blocked()) {
-                return new PropagationPathResult(ray.rayId(), hits, transmission, false, false);
+                return new PropagationPathResult(ray.rayId(), hits, transmission, false, false,complete);
             }
             hits.add(hit);
             double layerTransmission = materialTransmission(hit.material(), effectiveBand);
@@ -314,14 +349,14 @@ public final class GeometryPropagationService {
         return new PropagationBatchResult(hits, worldVersion, terrainVersion, dynamicVersion);
     }
 
-    private static OcclusionHit closest(OcclusionHit first, OcclusionHit second) {
-        if (!first.blocked()) {
-            return second;
+    private OcclusionHit closest(OcclusionHit terrain, OcclusionHit dynamic) {
+        OcclusionHit best = terrain.hitDistance() <= dynamic.hitDistance() ? terrain : dynamic;
+        if (Double.isFinite(terrain.firstUnknownDistance()) && terrain.firstUnknownDistance() <= best.hitDistance()) {
+            incompleteTerrain = true;
+            if (best != terrain) return new OcclusionHit(best.occluderType(), best.occluderId(),
+                    best.hitDistance(), terrain.firstUnknownDistance());
         }
-        if (!second.blocked()) {
-            return first;
-        }
-        return first.hitDistance() <= second.hitDistance() ? first : second;
+        return best;
     }
 
     private static Vec3d positionAtDistance(Vec3d origin, Vec3d target, double distance) {

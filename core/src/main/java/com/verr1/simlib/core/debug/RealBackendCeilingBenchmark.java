@@ -6,6 +6,7 @@ import com.verr1.simlib.core.debug.guidance.VesselArchetype;
 import com.verr1.simlib.core.debug.guidance.VesselConfig;
 import com.verr1.simlib.core.infrared.IrSeekerFrameQuery;
 import com.verr1.simlib.core.infrared.IrSeekerFrameResult;
+import com.verr1.simlib.core.infrared.IrRayDiagnostics;
 import com.verr1.simlib.core.math.Matrix3d;
 import com.verr1.simlib.core.math.Vec3d;
 import com.verr1.simlib.core.world.LodWorld;
@@ -35,7 +36,12 @@ public final class RealBackendCeilingBenchmark {
 
     public static void main(String[] args) {
         int vessels = intArg(args, "vessels", 10);
-        int[] seekerCounts = {25, 50, 100, 150, 200};
+        int[] seekerCounts = java.util.Arrays.stream(
+                        stringArg(args, "seekerCounts", "25,50,100,150,200").split(","))
+                .mapToInt(value -> Integer.parseInt(value.trim())).toArray();
+        if (seekerCounts.length == 0 || java.util.Arrays.stream(seekerCounts).anyMatch(value -> value <= 0)) {
+            throw new IllegalArgumentException("seekerCounts must contain positive counts");
+        }
         int frames = intArg(args, "frames", 40);
         int warmup = intArg(args, "warmup", 5);
         int radiusChunks = intArg(args, "radiusChunks", 128);
@@ -66,6 +72,7 @@ public final class RealBackendCeilingBenchmark {
                 + " archetype=" + archetypeArg
                 + " terrainSeed=" + terrainSeed
                 + " loadFromDisk=" + (loadFromDisk ? loadFromDiskArg : "no")
+                + " rayDiagnostics=" + IrRayDiagnostics.enabled()
                 + " parallel=" + com.verr1.simlib.core.world.LodParallelism.summary());
 
         GuidanceRangeConfig config = GuidanceRangeConfig.defaults()
@@ -175,6 +182,7 @@ public final class RealBackendCeilingBenchmark {
                     scenario.tick();
                     world.querySensorFrame(List.of(), queries);
                 }
+                IrRayDiagnostics.reset();
                 long[] frameNanos = new long[frames];
                 long[] indexNanos = new long[frames];
                 long[] irNanos = new long[frames];
@@ -205,10 +213,36 @@ public final class RealBackendCeilingBenchmark {
                         index.avgMs, ir.avgMs, totalRadiance,
                         (rt.totalMemory() - rt.freeMemory()) / 1048576.0,
                         stats.p95Ms <= 50.0 ? "PASS" : "MISS");
+                if (IrRayDiagnostics.enabled()) {
+                    printRayDiagnostics(count, IrRayDiagnostics.snapshot());
+                }
             }
         } finally {
             com.verr1.simlib.core.world.LodParallelism.shutdown();
         }
+    }
+
+    private static void printRayDiagnostics(int seekers, IrRayDiagnostics.Summary summary) {
+        System.out.printf(Locale.ROOT,
+                "IR_RAY_SUMMARY seekers=%d logicalRays=%d attempts=%d initialMisses=%d "
+                        + "finalMisses=%d finalMissPct=%.3f proxyHitToMiss=%d missTimePct=%.3f "
+                        + "summedTraceMs=%.3f%n",
+                seekers, summary.rays(), summary.attempts(), summary.initialMisses(),
+                summary.finalMiss().rays(), summary.finalMissPercent(), summary.proxyHitToMiss(),
+                summary.finalMissTimePercent(),
+                (summary.finalMiss().nanos() + summary.finalHit().nanos()) / 1_000_000.0);
+        printRayCategory(seekers, "final-miss", summary.finalMiss());
+        printRayCategory(seekers, "final-hit", summary.finalHit());
+        printRayCategory(seekers, "upward-miss", summary.upwardMiss());
+        printRayCategory(seekers, "horizontal-or-downward-miss", summary.otherMiss());
+    }
+
+    private static void printRayCategory(int seekers, String name, IrRayDiagnostics.Category category) {
+        System.out.printf(Locale.ROOT,
+                "IR_RAY_CATEGORY seekers=%d category=%s rays=%d meanUs=%.3f "
+                        + "summedTraceMs=%.3f meanSegmentMetres=%.1f%n",
+                seekers, name, category.rays(), category.averageMicros(),
+                category.nanos() / 1_000_000.0, category.averageSegmentMetres());
     }
 
     private static double archetypeAirY(VesselArchetype archetype, double x, double z) {

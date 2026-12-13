@@ -4,6 +4,8 @@ package com.verr1.simlib.core.debug;
 import com.verr1.simlib.core.math.Vec3d;
 import com.verr1.simlib.core.propagation.OcclusionHit;
 import com.verr1.simlib.core.world.FlatHeightField;
+import com.verr1.simlib.core.world.LodTerrainSnapshot;
+import com.verr1.simlib.core.world.LodWorldEngine;
 import com.verr1.simlib.core.world.HybridTerrainIndex;
 import com.verr1.simlib.core.world.LodTerrainCell;
 import com.verr1.simlib.core.world.LodTerrainChunk;
@@ -46,7 +48,7 @@ public final class RaycastComparisonBenchmark {
     private RaycastComparisonBenchmark() {
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         int raysPerScenario = DEFAULT_RAYS_PER_SCENARIO;
         int warmupPasses = DEFAULT_WARMUP_PASSES;
         int measuredPasses = DEFAULT_MEASURED_PASSES;
@@ -101,6 +103,40 @@ public final class RaycastComparisonBenchmark {
             OcclusionHit hit = terrain.index.hitSegment(ray.origin, ray.target, OPAQUE_THRESHOLD);
             return new Outcome(hit.blocked(), hit.hitDistance(), 0);
         });
+
+        // Exercise the production page tree, including residency tracking.
+        var path = java.nio.file.Files.createTempDirectory("simlib-ray-");
+        try (var engine = LodWorldEngine.create(path)) {
+            var pages = engine.openTerrain("bench",null);
+            for (int cx = -64; cx < 64; cx++) for (int cz = -64; cz < 64; cz++) {
+                List<LodTerrainSnapshot.Section> sections = new ArrayList<>();
+                int ci = terrain.grid.chunkIndex(cx*16,cz*16);
+                for (int y=0; y<256; y+=16) {
+                    byte[] bytes = new byte[4096];
+                    boolean any = false;
+                    for (int i=0; i<256; i++) {
+                        int height = terrain.grid.chunks[ci][i];
+                        for (int j=0; j<16 && j+y<height; j++) {
+                            bytes[i+256*j]=1;
+                            any = true;
+                        }
+                    }
+                    if (!any) break;
+                    sections.add(new LodTerrainSnapshot.Section(y/16,bytes));
+                }
+                engine.putTerrainChunkSnapshot(new LodTerrainSnapshot.Chunk("bench",cx,cz,0,256,sections));
+            }
+            pages.flushWrites();
+            HybridTerrainIndex precise = pages.queryIndex();
+            Agreement exact = measureAgreement(precise,terrain.grid,rays);
+            System.out.println("v3 agreement="+exact+" diagnostics="+pages.diagnostics());
+            runVariant("simlib.voxel1m", rays, measuredPasses, warmupPasses, ray -> {
+                OcclusionHit hit = precise.hitSegment(ray.origin, ray.target, OPAQUE_THRESHOLD);
+                if (!hit.terrainComplete()) throw new AssertionError("incomplete terrain");
+                return new Outcome(hit.blocked(),hit.hitDistance(),0);
+            });
+            System.out.println("after warm queries="+pages.diagnostics());
+        }
 
         runVariant("shaolib.ACTUAL", rays, measuredPasses, warmupPasses, (ray) -> {
             double[] r = ShaolibPort.raycast(terrain.grid, ray, ShaolibPort.Variant.ACTUAL);
@@ -160,6 +196,7 @@ public final class RaycastComparisonBenchmark {
                 + " avgNs=" + format(avgNs)
                 + " p50Ns=" + format(p50)
                 + " p95Ns=" + format(p95)
+                + " p99Ns=" + sorted[(int)(sorted.length*0.99)]
                 + " hitRate=" + percent((double) hitCount / (rays.size() * measuredPasses))
                 + " avgSteps=" + (stepSum == 0 ? "-" : format((double) stepSum / (rays.size() * measuredPasses)))
                 + " raysPerSecond=" + format(raysPerSecond)

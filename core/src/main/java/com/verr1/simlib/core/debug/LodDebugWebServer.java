@@ -480,7 +480,8 @@ public final class LodDebugWebServer implements AutoCloseable {
                 case "/api/terrain/shell.bin" -> Response.binary(200, "OK", "application/octet-stream", terrainChunksBinary(request.query(), true));
                 case "/api/terrain/visual.bin" -> Response.binary(200, "OK", "application/octet-stream", terrainVisualBinary(request.query()));
                 case "/api/terrain/mesh" -> Response.binary(200, "OK", "application/octet-stream", terrainMeshBinary(request.query()));
-                case "/api/terrain/manifest" -> Response.json(200, "OK", terrainTiles.manifestJson(stringQuery(request.query(), "world", "main")));
+                case "/api/terrain/diagnostics" -> Response.json(200,"OK",terrainTiles.diagnostics(stringQuery(request.query(), "world", "main")));
+                case "/api/terrain/manifest" -> Response.json(200, "OK", terrainManifestJson(request.query()));
                 case "/api/terrain/tile" -> Response.binary(200, "OK", "application/octet-stream", terrainTileBinary(request.query()));
                 case "/api/terrain/compact" -> Response.json(200, "OK", terrainCompactJson(request.query()));
                 case "/viewer/terrain-streaming.js" -> viewerJavascript();
@@ -670,7 +671,7 @@ public final class LodDebugWebServer implements AutoCloseable {
         }
         builder.append(',');
         builder.append("\"version\":").append(snapshot.version()).append(',');
-        builder.append("\"terrainVersion\":").append(lodServer.terrainVersion(worldId)).append(',');
+        builder.append("\"terrainVersion\":").append(terrainTiles.contentVersion(worldId)).append(',');
         builder.append("\"entityStaticVersion\":")
                 .append(lodServer.entityStaticVersion(worldId)).append(',');
         builder.append("\"resolution\":").append(resolution).append(',');
@@ -707,7 +708,7 @@ public final class LodDebugWebServer implements AutoCloseable {
         long sinceVersion = longQuery(query, "since", 0L, 0L, Long.MAX_VALUE);
         long timeoutMillis = longQuery(query, "timeoutMs", 25000L, 0L, 60000L);
         long version = lodServer.awaitWorldVersion(worldId, sinceVersion, timeoutMillis);
-        long terrainVersion = lodServer.terrainVersion(worldId);
+        long terrainVersion = terrainTiles.contentVersion(worldId);
         return "{"
                 + "\"worldId\":\"" + json(worldId) + "\","
                 + "\"version\":" + version + ","
@@ -730,7 +731,7 @@ public final class LodDebugWebServer implements AutoCloseable {
         builder.append('{');
         builder.append("\"worldId\":\"").append(json(snapshot.worldId())).append("\",");
         builder.append("\"version\":").append(snapshot.version()).append(',');
-        builder.append("\"terrainVersion\":").append(lodServer.terrainVersion(worldId)).append(',');
+        builder.append("\"terrainVersion\":").append(terrainTiles.contentVersion(worldId)).append(',');
         builder.append("\"entityStaticVersion\":")
                 .append(lodServer.entityStaticVersion(worldId)).append(',');
         builder.append("\"entities\":[");
@@ -1964,6 +1965,7 @@ public final class LodDebugWebServer implements AutoCloseable {
                 .append(jsonNumber((System.nanoTime() - startedNanos) / 1_000_000.0)).append(',');
         builder.append("\"mode\":\"").append(mode).append("\",");
         builder.append("\"candidateCount\":").append(result.candidateCount()).append(',');
+        builder.append("\"terrainComplete\":").append(result.terrainComplete()).append(',');
         builder.append("\"refinedCount\":").append(result.refinedCount()).append(',');
         builder.append("\"occlusionRaysUsed\":").append(result.occlusionRaysUsed()).append(',');
         builder.append("\"contacts\":[");
@@ -2709,6 +2711,7 @@ public final class LodDebugWebServer implements AutoCloseable {
             SensorMeasurementQuality quality
     ) {
         builder.append('{');
+        builder.append("\"terrainComplete\":").append(quality.terrainComplete()).append(',');
         builder.append("\"budgetExhausted\":").append(quality.budgetExhausted()).append(',');
         builder.append("\"sampledCoverage\":").append(jsonNumber(quality.sampledCoverage())).append(',');
         builder.append("\"confidence\":").append(jsonNumber(quality.confidence())).append(',');
@@ -4424,7 +4427,7 @@ public final class LodDebugWebServer implements AutoCloseable {
 
     /**
      * Authoritative display targets for this frame. The projection itself lives in core
-     * ({@link RadarDisplayProjection}), so the web layer and the game HUD cannot drift apart.
+     * ({@link RadarDisplayProjection}) for the web viewer.
      * The spans are then handed to the per-radar {@link RadarTargetSpanRetention} so a
      * whole-hull element stays on the scope for its hold time instead of flashing for the one
      * frame in which the beam happened to cross the ship.
@@ -4482,6 +4485,14 @@ public final class LodDebugWebServer implements AutoCloseable {
     }
 
     /** Live world ids known to the engine, sorted; the viewer world picker discovers them here. */
+    private String terrainManifestJson(Map<String, String> query) {
+        String world = stringQuery(query, "world", "main");
+        if (!query.containsKey("nearX") || !query.containsKey("nearZ")) return terrainTiles.manifestJson(world);
+        return terrainTiles.nearbyManifestJson(world,
+                intQuery(query, "nearX", 0, -1000000, 1000000),
+                intQuery(query, "nearZ", 0, -1000000, 1000000));
+    }
+
     private String worldsJson() {
         java.util.List<String> ids = new java.util.ArrayList<>(lodServer.engine().worldIds());
         java.util.Collections.sort(ids);
@@ -4774,6 +4785,7 @@ public final class LodDebugWebServer implements AutoCloseable {
                 .append("],\"maxDist\":").append(format(maxDist))
                 .append(",\"rays\":[");
         Set<String> hitCells = new LinkedHashSet<>();
+        int grid = lodServer.engine().terrainPages(worldId)==null ? 2 : 1;
         for (int i = 0; i < results.size(); i++) {
             if (i > 0) {
                 sb.append(',');
@@ -4788,6 +4800,7 @@ public final class LodDebugWebServer implements AutoCloseable {
             sb.append("\"tx\":").append(format(in.target().x())).append(',');
             sb.append("\"ty\":").append(format(in.target().y())).append(',');
             sb.append("\"tz\":").append(format(in.target().z())).append(',');
+            sb.append("\"terrainComplete\":").append(out.terrainComplete()).append(',');
             boolean blocked = out.blocked();
             sb.append("\"blocked\":").append(blocked).append(',');
             sb.append("\"hitDist\":").append(format(out.hitDistance()));
@@ -4816,15 +4829,11 @@ public final class LodDebugWebServer implements AutoCloseable {
                 sb.append(",\"hy\":").append(format(hy));
                 sb.append(",\"hz\":").append(format(hz));
                 if (out.occluderType() == com.verr1.simlib.core.propagation.OccluderType.TERRAIN) {
-                    int gx = (int) Math.floor(hx / 4.0);
-                    int gy = (int) Math.floor(hy / 4.0);
-                    int gz = (int) Math.floor(hz / 4.0);
-                    int sx = (int) Math.floor((hx - gx * 4.0) / 2.0);
-                    int sy = (int) Math.floor((hy - gy * 4.0) / 2.0);
-                    int sz = (int) Math.floor((hz - gz * 4.0) / 2.0);
-                    sx = Math.max(0, Math.min(1, sx));
-                    sy = Math.max(0, Math.min(1, sy));
-                    sz = Math.max(0, Math.min(1, sz));
+                    int bx = (int)Math.floor(hx + Math.signum(rdx)*1e-7);
+                    int by = (int)Math.floor(hy + Math.signum(rdy)*1e-7);
+                    int bz = (int)Math.floor(hz + Math.signum(rdz)*1e-7);
+                    int gx = bx>>2, gy = by>>2, gz = bz>>2;
+                    int sx = (bx&3)/grid, sy = (by&3)/grid, sz = (bz&3)/grid;
                     hitCells.add(gx + "," + gy + "," + gz + "," + sx + "," + sy + "," + sz);
                 }
             }
@@ -4836,7 +4845,7 @@ public final class LodDebugWebServer implements AutoCloseable {
             if (!firstHit) sb.append(',');
             firstHit = false;
             String[] parts = hc.split(",");
-            sb.append("{\"gx\":").append(parts[0])
+            sb.append("{\"size\":").append(grid).append(",\"gx\":").append(parts[0])
               .append(",\"gy\":").append(parts[1])
               .append(",\"gz\":").append(parts[2])
               .append(",\"sx\":").append(parts.length > 3 ? parts[3] : "0")
@@ -5339,10 +5348,10 @@ public final class LodDebugWebServer implements AutoCloseable {
               for (const hit of data.hits) {
                 const gx = hit.gx, gy = hit.gy, gz = hit.gz;
                 const sx = hit.sx || 0, sy = hit.sy || 0, sz = hit.sz || 0;
-                // 2x2x2 subcell box at hit position
-                const x0 = gx * 4 + sx * 2, x1 = x0 + 2;
-                const y0 = gy * 4 + sy * 2, y1 = y0 + 2;
-                const z0 = gz * 4 + sz * 2, z1 = z0 + 2;
+                const size = hit.size || 2;
+                const x0 = gx * 4 + sx * size, x1 = x0 + size;
+                const y0 = gy * 4 + sy * size, y1 = y0 + size;
+                const z0 = gz * 4 + sz * size, z1 = z0 + size;
                 // 12 edges of the box
                 const edges = [
                   [x0,y0,z0, x1,y0,z0], [x0,y0,z1, x1,y0,z1],
@@ -5672,11 +5681,6 @@ public final class LodDebugWebServer implements AutoCloseable {
             const canvas = document.getElementById('view');
             const overlay = document.getElementById('overlay');
             const ctx = overlay.getContext('2d');
-            // The 3D terrain/entity view is GPU-resident by design (non-simulation
-            // path): prefer the high-performance GPU and keep the CPU canvas fallback
-            // strictly as a last resort when WebGL is genuinely unavailable.
-            const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, powerPreference: 'high-performance' })
-              || canvas.getContext('webgl', { antialias: false, alpha: false, powerPreference: 'high-performance' });
             const statusEl = document.getElementById('status');
             const cameraStatusEl = document.getElementById('camera-status');
             const worldEl = document.getElementById('world');
@@ -5854,13 +5858,13 @@ public final class LodDebugWebServer implements AutoCloseable {
             }
             // 世界发现：/api/worlds 列出后端全部活跃世界 id 并填进 world 输入框的候选下拉，
             // 游戏内各维度（minecraft_overworld 等）不再需要手背 id；周期刷新跟上世界增删。
-            // 默认修复（2026-08-21）：输入框默认值 "main" 只是离线/预览世界的占位，游戏内
+            // 输入框默认值 "main" 只是离线/预览世界的占位，游戏内
             // 世界是 minecraft_overworld —— 以前只填 datalist 不自动切换，用户打开页面不手动
             // 选世界就永远看着空 main，地形/船全部“加载不出来”。现在只要用户没带 ?world=
-            // 且没手动改过输入框，当前值不在活跃列表时自动切到第一个活跃世界并重拉地形。
+            // 且没手动改过输入框，占位 main 优先让位于已加载的主世界。
             let worldManuallySet = Boolean(urlWorld && urlWorld.trim());
             worldEl.addEventListener('input', () => { worldManuallySet = true; });
-            async function refreshWorldList() {
+            async function refreshWorldList(initial = false) {
               try {
                 const resp = await fetch('/api/worlds', { cache: 'no-store' });
                 if (!resp.ok) return;
@@ -5873,16 +5877,23 @@ public final class LodDebugWebServer implements AutoCloseable {
                   opt.value = id;
                   list.appendChild(opt);
                 }
-                if (!worldManuallySet && !data.worlds.includes(worldEl.value)) {
-                  const preferred = data.worlds.find(id => id.includes('overworld')) || data.worlds[0];
+                // A previous page can leave an empty "main" in the live world set.
+                const overworld = data.worlds.find(id => id === 'minecraft_overworld')
+                  || data.worlds.find(id => id.includes('overworld'));
+                if (!worldManuallySet && (!data.worlds.includes(worldEl.value)
+                    || (worldEl.value === 'main' && overworld))) {
+                  const preferred = overworld || data.worlds[0];
                   worldEl.value = preferred;
-                  // 与用户手动改世界同一条重载链路：重置缓存 + 重拉全量快照 + 地形同步。
-                  // fetch 回调总在脚本执行完后运行，change 监听器此时已注册。
-                  worldEl.dispatchEvent(new Event('change'));
+                  if (initial) {
+                    lastWorldId = preferred;
+                    if (debugCameraRequested) cameraSpawnInitializedWorld = preferred;
+                  } else {
+                    worldEl.dispatchEvent(new Event('change'));
+                  }
                 }
               } catch (err) { /* 世界列表失败不影响主加载链路 */ }
             }
-            refreshWorldList();
+            const initialWorldList = refreshWorldList(true);
             setInterval(refreshWorldList, 5000);
             function debugViewNumber(name, fallback) {
               // URLSearchParams.get returns null when the parameter is absent; Number(null) is 0,
@@ -5918,6 +5929,11 @@ public final class LodDebugWebServer implements AutoCloseable {
             }
             window.addEventListener('resize', resize);
             resize();
+            // The 3D terrain/entity view is GPU-resident by design (non-simulation
+            // path): prefer the high-performance GPU and keep the CPU canvas fallback
+            // strictly as a last resort when WebGL is genuinely unavailable.
+            const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, powerPreference: 'high-performance' })
+              || canvas.getContext('webgl', { antialias: false, alpha: false, powerPreference: 'high-performance' });
             let glInitError = '';
             if (!gl) {
               glInitError = 'no-webgl-context';
@@ -6114,6 +6130,7 @@ public final class LodDebugWebServer implements AutoCloseable {
                   + '&maxTerrainCells=0', { cache: 'no-store', signal: controller.signal });
                 clearTimeout(timeoutId);
                 const snapshot = await response.json();
+                if (worldId !== (worldEl.value || 'main')) return;
                 const snapshotTimeSeconds = performance.now() / 1000;
                 for (const entity of snapshot.entities || []) {
                   entity.poseClientTimeSeconds = snapshotTimeSeconds;
@@ -6160,6 +6177,7 @@ public final class LodDebugWebServer implements AutoCloseable {
               const worldId = worldEl.value || 'main';
               const response = await fetch('/api/world/dynamic?world=' + encodeURIComponent(worldId), { cache: 'no-store' });
               const dyn = await response.json();
+              if (worldId !== (worldEl.value || 'main')) return;
               if (!lastSnapshot || dyn.worldId !== lastWorldId) {
                 await loadWorld();
                 return;
@@ -6391,10 +6409,12 @@ public final class LodDebugWebServer implements AutoCloseable {
                 + ' players=' + ((lastSnapshot.players || []).length));
             }
 
-            loadWorld()
+            // Resolve automatic world selection while WebGL initializes. Explicit links
+            // can fetch their snapshot immediately, independently of the world list.
+            (worldManuallySet ? loadWorld() : initialWorldList.then(loadWorld))
               .then(() => scheduleTerrainSync(true))
               .catch(() => updateStatus('disconnected'))
-                .finally(watchWorld);
+              .finally(watchWorld);
 
             function placeTestBoxAtCamera() {
               const half = [TEST_BOX_SIZE[0] * 0.5, TEST_BOX_SIZE[1] * 0.5, TEST_BOX_SIZE[2] * 0.5];
@@ -6514,7 +6534,7 @@ public final class LodDebugWebServer implements AutoCloseable {
               const irSize = seekerResolutionNN();
               const irRayBudget = Math.min(1048576, irSize * irSize);
               // 量程跟随相机高度：固定 4800m 时升到 5500m 俯视会让正下方地面整体超程
-              // 退化成天空基线（用户实测“5500 格底面信号直接没了”）。留 1.5km 斜距余量。
+              // 退化成天空基线。留 1.5km 斜距余量。
               const irMaxRange = Math.min(
                 100000, Math.max(4800, Math.ceil(camera.y * 2 + 1500))
               );

@@ -1,5 +1,7 @@
 package com.verr1.simlib.neoforge;
 
+import com.verr1.simlib.minecraft.SimlibFeedback;
+import com.verr1.simlib.minecraft.SimlibSync;
 import com.mojang.brigadier.Command;
 import com.verr1.simlib.core.SimlibCore;
 import com.verr1.simlib.core.world.LodEntityFrame;
@@ -10,9 +12,6 @@ import com.verr1.simlib.core.world.LodWorldEngine;
 import com.verr1.simlib.core.infrared.VolumetricThermalSource;
 import com.verr1.simlib.core.radar.RadarRwrAlert;
 import com.verr1.simlib.neoforge.block.SimlibRadarBlocks;
-import com.verr1.simlib.neoforge.hud.SimlibHudRenderer;
-import com.verr1.simlib.neoforge.network.HeightfieldNetwork;
-import com.verr1.simlib.neoforge.network.SensorFrameNetwork;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
 import net.minecraft.core.BlockPos;
@@ -34,11 +33,8 @@ import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
 import net.neoforged.neoforge.event.entity.EntityLeaveLevelEvent;
-import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.level.BlockEvent;
 import net.neoforged.neoforge.event.level.ChunkEvent;
-import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
-import net.neoforged.neoforge.network.registration.PayloadRegistrar;
 import net.neoforged.neoforge.event.server.ServerStartedEvent;
 import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
@@ -63,16 +59,13 @@ public final class SimlibNeoForgeMod {
     private static final int STARTUP_TERRAIN_LOAD_BLOCK_RADIUS = Integer.parseInt(
             System.getProperty("simlib.lod.startupTerrainLoadBlockRadius", "-1"));
     private static final System.Logger STARTUP_LOAD_LOG = System.getLogger("simlib.startup.terrain");
-    private final MinecraftTerrainLodBridge terrainLodBridge = new MinecraftTerrainLodBridge();
-    private final SimlibHudRenderer hudRenderer = SimlibHudRenderer.INSTANCE;
+    private static final MinecraftTerrainLodBridge terrainLodBridge = new MinecraftTerrainLodBridge();
     private final LodEntityTripleBuffer entityTripleBuffer = new LodEntityTripleBuffer();
-    // 实体差分状态按维度 worldId 分桶（2026-08-18 修复）：此前两张表全维度共享，每个维度的
-    // “未见即移除”扫描会把其他维度实体的哈希互相清空，差分每 tick 失效、全部实体全量重捕。
-    // 分桶后移除判定只在同维度键集上进行；实体跨维度旅行天然表现为旧维度移除 + 新维度新增。
+    // 实体状态按维度分桶，跨维度移动对应旧维度移除和新维度添加。
     private final Map<String, Map<UUID, Long>> entityStateHashes = new ConcurrentHashMap<>();
     private final Map<String, Set<UUID>> playerEntityIds = new ConcurrentHashMap<>();
     /*
-     * 事件驱动实体注册表（2026-08-21，与 Forge 同构，替代 level.getAllEntities() 每 tick 轮询）：
+     * 事件驱动实体注册表：
      * getAllEntities 只返回区块可见实体，受视距/模拟距离限制，矿车/船/导弹等 MC 实体超出后
      * 不再进入 LOD 世界。EntityJoinLevelEvent 注册（持强引用）；任何 leave（包括区块卸载）
      * 都先从 LOD 世界删除，重载时由 join 重新注册。每 tick 仍轮询在区实体刷新位姿/哈希。
@@ -81,33 +74,24 @@ public final class SimlibNeoForgeMod {
     private volatile boolean entityRegistryNeedsReseed = true;
     private final ConcurrentLinkedQueue<EntityFrameUpdate> pendingEntityFrames = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean entityFrameDispatchScheduled = new AtomicBoolean(false);
-    private final Set<UUID> heightfieldSyncedPlayers = ConcurrentHashMap.newKeySet();
 
     public SimlibNeoForgeMod(IEventBus modEventBus) {
+        modEventBus.addListener(SyncNetwork::register);
         SimlibRadarBlocks.BLOCKS.register(modEventBus);
         SimlibRadarBlocks.ITEMS.register(modEventBus);
         SimlibRadarBlocks.BLOCK_ENTITIES.register(modEventBus);
         com.verr1.simlib.neoforge.missile.SimlibMissileRegistry.ENTITY_TYPES.register(modEventBus);
         NeoForge.EVENT_BUS.register(this);
-        modEventBus.addListener(hudRenderer::onRegisterGuiLayers);
-        modEventBus.addListener(this::onRegisterPayloads);
-    }
-
-    private void onRegisterPayloads(RegisterPayloadHandlersEvent event) {
-        PayloadRegistrar registrar = event.registrar("1");
-        HeightfieldNetwork.register(registrar);
-        SensorFrameNetwork.register(registrar);
     }
 
     @SubscribeEvent
     public void onRegisterCommands(RegisterCommandsEvent event) {
-        ensureTerrainCacheLoaded();
         event.getDispatcher().register(
                 Commands.literal(MOD_ID)
                         .requires(source -> source.hasPermission(2))
                         .then(Commands.literal("stats")
                                 .executes(context -> {
-                                    String line = SimlibCore.lodServer().stats().formatDebugLine();
+                                    String line = SimlibCore.lodServer().stats().formatDebugLine() + " " + SimlibFeedback.status() + " " + SimlibSync.status();
                                     context.getSource().sendSuccess(() -> Component.literal(line), false);
                                     return Command.SINGLE_SUCCESS;
                                 }))
@@ -215,28 +199,45 @@ public final class SimlibNeoForgeMod {
     public void onServerTick(ServerTickEvent.Post event) {
         ensureCoreStarted();
         SimlibCore.lodServer().ensureWorkerAlive();
-        ensureTerrainCacheLoaded();
-        SableBridge.tick(event.getServer());
+        SimlibSync.tick(event.getServer());
+        long remaining = terrainLodBridge.flushDirtyCells();
+        terrainLodBridge.recordMovingCapture(SableBridge.tick(event.getServer(), remaining));
         // Drain queued core world events and dispatch to platform listeners on the main
         // thread (tick boundary, no core locks held).
         SimlibCore.lodServer().drainAllEvents(SimlibEvents::dispatch);
         syncEntities(event.getServer());
-        terrainLodBridge.flushDirtyCells();
-        hudRenderer.tick(event.getServer());
-        syncHeightfieldClients(event.getServer());
+        if (event.getServer().getTickCount() % 10 == 0) {
+            for (ServerLevel level : event.getServer().getAllLevels()) {
+                var pages = SimlibCore.lodServer().engine().terrainPages(SimlibWorldIds.of(level));
+                if (pages != null) for (var player : level.players()) {
+                    pages.nearby(player.getBlockX() >> 4, player.getBlockZ() >> 4);
+                }
+            }
+        }
     }
 
-    /**
-     * Startup terrain readback (plan A): after a restart the in-memory LOD world is empty and
-     * only re-streams chunks players walk into (4/tick). Persisted .slor data is submitted to
-     * the worker queue once per dimension so rays/sensors see the whole previously explored
-     * world immediately. Live snapshots still refresh any chunk the game loads afterwards
-     * (bridge keys off terrainChunkLiveSnapshotted). Disable with
-     * {@code -Dsimlib.lod.startupTerrainLoad=false}; cap by origin radius (blocks) with
-     * {@code -Dsimlib.lod.startupTerrainLoadBlockRadius=N}.
-     */
+    @SubscribeEvent
+    public void onSaveOpen(net.neoforged.neoforge.event.server.ServerAboutToStartEvent event) {
+        var root = event.getServer().getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT);
+        SimlibCore.lodServer().beginSession(root.resolve("simlib").resolve("terrain"));
+        SimlibFeedback.start(event.getServer());
+        SimlibSync.start(event.getServer(), new SyncNetwork());
+    }
+
     @SubscribeEvent
     public void onServerStarted(ServerStartedEvent event) {
+        boolean legacy = Boolean.getBoolean("simlib.terrain.legacy");
+        var materials = MinecraftTerrainLodBridge.prepareMaterials(!legacy && STARTUP_TERRAIN_LOAD);
+        if (!legacy) {
+            var root = event.getServer().getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT);
+            for (ServerLevel level : event.getServer().getAllLevels()) {
+                var directory = net.minecraft.world.level.dimension.DimensionType.getStorageFolder(
+                        level.dimension(), root).resolve("region");
+                var pages = SimlibCore.lodServer().engine().openTerrain(SimlibWorldIds.of(level),null);
+                if (materials != null) pages.startBaker(directory,materials);
+            }
+            return;
+        }
         if (!STARTUP_TERRAIN_LOAD) {
             return;
         }
@@ -260,6 +261,8 @@ public final class SimlibNeoForgeMod {
 
     @SubscribeEvent
     public void onServerStopping(ServerStoppingEvent event) {
+        SimlibSync.stop(event.getServer());
+        SimlibFeedback.stop(event.getServer());
         SimlibCore.clearWorldStates();
         // External twin drivers die with the server: their claims must not leak into the
         // next session's auto-mirror (a stale claim would silently hide that entity).
@@ -285,7 +288,7 @@ public final class SimlibNeoForgeMod {
         if (!shouldTrackEntity(entity)) {
             return;
         }
-        // Externally claimed entities (e.g. mwr missile twins owning mc:<uuid>) are fully
+        // Externally claimed entities are fully
         // managed by their claimer: no auto mirror, no leave-side removal either.
         if (ExternalMirrorClaims.isClaimed(SimlibWorldIds.of(level), entity.getUUID())) {
             return;
@@ -311,102 +314,47 @@ public final class SimlibNeoForgeMod {
     }
 
     @SubscribeEvent
-    public void onPlayerLoggedOut(PlayerEvent.PlayerLoggedOutEvent event) {
-        if (event.getEntity() instanceof ServerPlayer player) {
-            heightfieldSyncedPlayers.remove(player.getUUID());
-            hudRenderer.onPlayerLoggedOut(player);
-        }
-    }
-
-    @SubscribeEvent
     public void onChunkLoad(ChunkEvent.Load event) {
         ensureCoreStarted();
-        ensureTerrainCacheLoaded();
         if (event.getLevel() instanceof ServerLevel level && event.getChunk() instanceof LevelChunk chunk) {
+            if (SableBridge.isSubLevel(level,chunk.getPos().getWorldPosition())) return;
             terrainLodBridge.ensureChunk(level, chunk);
-            sendHeightfield(level, chunk);
         }
     }
 
     @SubscribeEvent
     public void onBlockBreak(BlockEvent.BreakEvent event) {
         ensureCoreStarted();
-        ensureTerrainCacheLoaded();
-        terrainLodBridge.markDirty(event.getLevel(), event.getPos());
-        SableBridge.onPotentialBlockChanged(event.getLevel(), event.getPos());
-        if (event.getLevel() instanceof ServerLevel level) {
-            sendHeightfieldForPos(level, event.getPos());
-        }
+        if (event.getLevel() instanceof ServerLevel level)
+            SableBridge.onBlockStateChanged(level, event.getPos(), null, null);
     }
 
     @SubscribeEvent
     public void onBlockPlace(BlockEvent.EntityPlaceEvent event) {
         ensureCoreStarted();
-        ensureTerrainCacheLoaded();
-        terrainLodBridge.markDirty(event.getLevel(), event.getPos());
-        SableBridge.onPotentialBlockChanged(event.getLevel(), event.getPos());
-        if (event.getLevel() instanceof ServerLevel level) {
-            sendHeightfieldForPos(level, event.getPos());
-        }
+        if (event.getLevel() instanceof ServerLevel level)
+            SableBridge.onBlockStateChanged(level, event.getPos(), null, null);
     }
 
     @SubscribeEvent
     public void onFluidPlaceBlock(BlockEvent.FluidPlaceBlockEvent event) {
         ensureCoreStarted();
-        ensureTerrainCacheLoaded();
-        terrainLodBridge.markDirty(event.getLevel(), event.getPos());
-        SableBridge.onPotentialBlockChanged(event.getLevel(), event.getPos());
-        if (event.getLevel() instanceof ServerLevel level) {
-            sendHeightfieldForPos(level, event.getPos());
-        }
+        if (event.getLevel() instanceof ServerLevel level)
+            SableBridge.onBlockStateChanged(level, event.getPos(), null, null);
+    }
+
+    public static void onChunkBlockStateChanged(net.minecraft.world.level.Level level,
+                                                net.minecraft.core.BlockPos pos) {
+        if (!SableBridge.isSubLevel(level, pos)) onTerrainBlockChanged(level, pos);
+    }
+
+    static void onTerrainBlockChanged(net.minecraft.world.level.Level level, BlockPos pos) {
+        if (level instanceof ServerLevel server && server.getServer().isSameThread())
+            terrainLodBridge.markDirty(server,pos);
     }
 
     private static void ensureCoreStarted() {
         SimlibCore.start();
-    }
-
-    private static void sendHeightfield(ServerLevel level, LevelChunk chunk) {
-        for (ServerPlayer player : level.getServer().getPlayerList().getPlayers()) {
-            HeightfieldNetwork.sendToPlayer(player, level, chunk, SimlibWorldIds.of(level));
-        }
-    }
-
-    private static void sendHeightfieldForPos(ServerLevel level, BlockPos pos) {
-        LevelChunk chunk = level.getChunkSource().getChunkNow(
-                Math.floorDiv(pos.getX(), 16),
-                Math.floorDiv(pos.getZ(), 16)
-        );
-        if (chunk != null) {
-            sendHeightfield(level, chunk);
-        }
-    }
-
-    private void syncHeightfieldClients(MinecraftServer server) {
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-            if (!heightfieldSyncedPlayers.add(player.getUUID())) {
-                continue;
-            }
-            sendHeightfieldRadius(player);
-        }
-    }
-
-    private static void sendHeightfieldRadius(ServerPlayer player) {
-        ServerLevel level = player.serverLevel();
-        int radius = 8;
-        int centerX = player.blockPosition().getX() >> 4;
-        int centerZ = player.blockPosition().getZ() >> 4;
-        for (int dz = -radius; dz <= radius; dz++) {
-            for (int dx = -radius; dx <= radius; dx++) {
-                LevelChunk chunk = level.getChunkSource().getChunkNow(centerX + dx, centerZ + dz);
-                if (chunk != null) {
-                    HeightfieldNetwork.sendToPlayer(player, level, chunk, SimlibWorldIds.of(level));
-                }
-            }
-        }
-    }
-
-    private void ensureTerrainCacheLoaded() {
-        ensureCoreStarted();
     }
 
     private void syncEntities(MinecraftServer server) {

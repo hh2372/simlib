@@ -4,7 +4,7 @@
   // Terrain is intentionally kept out of the legacy monolithic vertex buffer.
   // Every entry below owns an independent VBO/IBO and can change LOD without
   // stalling or reallocating the rest of the world.
-  const COARSEST_LOD = 4;
+  let COARSEST_LOD = 4;
   const FETCH_CONCURRENCY = 12;
   const MAX_PENDING_UPLOADS = 24;
   const UPLOADS_PER_TICK = 12;
@@ -16,7 +16,7 @@
   // ~256 draw calls instead of one per tile (thousands at altitude).
   const FAR_BUCKET_SHIFT = 2;
   const GPU_BUDGET_BYTES = 384 * 1024 * 1024;
-  const LOD_DISTANCES = [192, 512, 1280, 3072];
+  let LOD_DISTANCES = [192, 512, 1280, 3072];
   const LOD_HYSTERESIS = 1.16;
 
   const stream = {
@@ -40,6 +40,8 @@
     tileProgram: null,
     uintIndices: false,
     generation: 1,
+    firstDraw: null,
+    startedAt: null,
     farBuckets: new Map(),
     farBucketDirty: new Set(),
     // Tiles whose mesh must be refetched because a chunk inside them (or in their
@@ -47,7 +49,7 @@
     // upload lands — destroying it eagerly used to punch visible holes around every
     // terrain update (3x3 tiles per changed chunk).
     staleKeys: new Set(),
-    // Terrain diagnostics (2026-08-21): the status line reports where the stream stands so
+    // Terrain diagnostics: the status line reports where the stream stands so
     // "terrain won't load" reports become self-identifying (manifest error vs empty manifest
     // vs fetch failures vs everything-loaded-but-not-drawn).
     manifestError: '',
@@ -70,6 +72,9 @@
 
   function resetStream() {
     stream.generation++;
+    stream.manifestRequest = null;
+    stream.firstDraw = null;
+    stream.startedAt = stream.startedAt === null ? 0 : performance.now();
     for (const request of stream.inFlight.values()) {
       request.controller.abort();
     }
@@ -140,12 +145,20 @@
 
   async function ensureManifest(force) {
     const worldId = worldEl.value || 'main';
-    if (!force && stream.manifest && stream.worldId === worldId) {
+    // Let the first snapshot set the player camera before choosing the startup tiles.
+    if (!lastSnapshot || lastWorldId !== worldId) return null;
+    if (!force && stream.manifest && stream.worldId === worldId
+        && (!stream.manifest.partial || performance.now() < stream.expandAfter)) {
       return stream.manifest;
     }
     if (stream.manifestRequest) return stream.manifestRequest;
     const generation = stream.generation;
-    stream.manifestRequest = fetch('/api/terrain/manifest?world=' + encodeURIComponent(worldId), {
+    if (!stream.manifest) {
+      stream.nearX = Math.floor(camera.x / 128);
+      stream.nearZ = Math.floor(camera.z / 128);
+    }
+    const near = stream.manifest ? '' : '&nearX=' + stream.nearX + '&nearZ=' + stream.nearZ;
+    stream.manifestRequest = fetch('/api/terrain/manifest?world=' + encodeURIComponent(worldId) + near, {
       cache: 'no-store'
     }).then(function (response) {
       if (!response.ok) throw new Error('terrain manifest HTTP ' + response.status);
@@ -156,18 +169,26 @@
         throw new Error('unsupported terrain manifest');
       }
 
+      stream.manifestError = '';
       const oldDescriptors = stream.descriptors;
+      const expanding = stream.manifest && stream.manifest.partial;
       const nextDescriptors = new Map();
       for (const tile of manifest.tiles) {
         const key = tileKey(tile.x, tile.z);
         nextDescriptors.set(key, tile);
         const old = oldDescriptors.get(key);
-        if (old && String(old.version) !== String(tile.version)) {
+        // Most new keys on expansion simply lie outside the initial window.
+        const added = !old && oldDescriptors.size && (!expanding ||
+          (stream.manifest.terrainVersion !== manifest.terrainVersion
+            && Math.abs(tile.x - stream.nearX) <= 2 && Math.abs(tile.z - stream.nearZ) <= 2));
+        if ((old && String(old.version) !== String(tile.version)) || added) {
           invalidateDescriptorAndNeighbors(tile.x, tile.z);
         }
       }
       for (const [key] of oldDescriptors) {
         if (!nextDescriptors.has(key)) {
+          const previous = oldDescriptors.get(key);
+          invalidateDescriptorAndNeighbors(previous.x, previous.z);
           stream.staleKeys.delete(key);
           const resident = stream.resident.get(key);
           if (resident) destroyResident(resident);
@@ -183,19 +204,29 @@
       }
 
       stream.worldId = worldId;
+      COARSEST_LOD = manifest.lods && manifest.lods.length === 6 ? 5 : 4;
+      LOD_DISTANCES = COARSEST_LOD === 5 ? [192, 512, 1280, 3072, 6144] : [192, 512, 1280, 3072];
       stream.manifest = manifest;
+      // A full legacy scan can occupy an HTTP worker for seconds. Start it after
+      // the first draw, with a timeout for invisible or empty startup tiles.
+      if (manifest.partial) stream.expandAfter = performance.now() + 1000;
       stream.descriptors = nextDescriptors;
       lastTerrainVersion = Number(manifest.terrainVersion) || 0;
       rebuildQueue();
       pumpRequests();
       updateSceneStatus(' streaming');
+      // If the camera is outside known coverage, fall through immediately.
+      if (manifest.partial && !manifest.tiles.length) {
+        setTimeout(() => { if (generation === stream.generation) scheduleTerrainSync(true); }, 0);
+      }
       return manifest;
     }).catch(function (error) {
       // Recorded for the status diagnostics; the caller decides the user-facing status.
+      if (generation !== stream.generation) return null;
       stream.manifestError = (error && error.message) || String(error);
       throw error;
     }).finally(function () {
-      stream.manifestRequest = null;
+      if (generation === stream.generation) stream.manifestRequest = null;
     });
     return stream.manifestRequest;
   }
@@ -256,7 +287,7 @@
       if (stream.inFlight.has(key) || stream.pendingKeys.has(key)) {
         continue;
       }
-      const loaded = tileLoadedState(key);
+      const loaded = tileLoadedState(key, tile);
       const distance = tileDistance(tile);
       const targetLod = loaded ? desiredLod(distance, { lod: loaded.lod }) : COARSEST_LOD;
       // Stale (chunk changed under it) or version-mismatched tiles refetch at their
@@ -268,14 +299,10 @@
       if (!stale && loaded && loaded.lod === targetLod && String(loaded.tileVersion) === String(tile.version)) {
         continue;
       }
-      // 粗块全图铺底优先：所有未加载 tile 先按距离铺满 lod4，
-      // 精化任务排在全图粗块完成之后（近处先精化）。
-      let priority;
-      if (!loaded) {
-        priority = distance + forwardPriority(tile);
-      } else {
-        priority = 1_000_000 + distance + forwardPriority(tile);
-      }
+      // Give the camera a coarse footprint first, then refine the foreground
+      // before streaming distant tiles. Keep a coarse copy until its replacement arrives.
+      const priority = distance + forwardPriority(tile)
+        + (!loaded ? 0 : targetLod === 0 ? 192 : targetLod === 1 ? 768 : 1_000_000);
       tasks.push({ key: key, tile: tile, lod: targetLod, priority: priority });
     }
     tasks.sort(function (a, b) { return a.priority - b.priority; });
@@ -284,7 +311,8 @@
 
   function pumpRequests() {
     if (!stream.manifest || stream.pendingUploads.length >= MAX_PENDING_UPLOADS) return;
-    while (stream.activeFetches < FETCH_CONCURRENCY && stream.queue.length > 0
+    const limit = stream.firstDraw === null && stream.manifest.partial ? 2 : FETCH_CONCURRENCY;
+    while (stream.activeFetches < limit && stream.queue.length > 0
         && stream.pendingUploads.length < MAX_PENDING_UPLOADS) {
       const task = stream.queue.shift();
       if (stream.inFlight.has(task.key)) continue;
@@ -307,7 +335,7 @@
         return response.arrayBuffer();
       })
       .then(function (buffer) {
-        if (generation !== stream.generation) return;
+        if (generation !== stream.generation || !stream.descriptors.has(task.key)) return;
         const parsed = parseTile(buffer);
         stream.pendingUploads.push({
           key: task.key,
@@ -325,6 +353,7 @@
         }
       })
       .finally(function () {
+        if (generation !== stream.generation) return;
         stream.inFlight.delete(task.key);
         stream.activeFetches = Math.max(0, stream.activeFetches - 1);
         pumpRequests();
@@ -401,13 +430,12 @@
   }
 
   /** Loaded-check across fine residents and coarse mega-bucket tiles. */
-  function tileLoadedState(key) {
+  function tileLoadedState(key, tile) {
     const resident = stream.resident.get(key);
     if (resident) {
       return { lod: resident.lod, tileVersion: resident.tileVersion };
     }
-    const bucket = stream.farBuckets.get(farBucketKey(
-      Number(key.split(',')[0]), Number(key.split(',')[1])));
+    const bucket = stream.farBuckets.get(farBucketKey(tile.x, tile.z));
     if (bucket) {
       const geom = bucket.tiles.get(key);
       if (geom) {
@@ -421,6 +449,7 @@
     if (!glRenderer || stream.pendingUploads.length === 0) return;
     const item = stream.pendingUploads.shift();
     stream.pendingKeys.delete(item.key);
+    if (!stream.descriptors.has(item.key)) return;
     const parsed = item.parsed;
     const glContext = glRenderer.gl;
 
@@ -789,9 +818,8 @@
     if (now - stream.lastTick >= STREAM_TICK_MS) {
       stream.lastTick = now;
       ensureManifest(false).catch(function () { updateStatus('terrain disconnected'); });
-      rebuildQueue();
+      if (queuePrioritiesStale() || stream.queueDirty) rebuildQueue();
       pumpRequests();
-      countCoarseCoverage();
       updateSceneStatus();
     }
     let uploaded = 0;
@@ -914,15 +942,18 @@
     glContext.disable(glContext.POLYGON_OFFSET_FILL);
     stream.visibleTiles = drawnTiles;
     stream.drawnTriangles = triangles;
+    if (triangles > 0 && stream.firstDraw === null) {
+      stream.firstDraw = Math.round(performance.now() - stream.startedAt);
+      rebuildQueue();
+      pumpRequests();
+      if (stream.manifest.partial) scheduleTerrainSync(true);
+      updateSceneStatus();
+    }
   };
 
   scheduleTerrainSync = function (force) {
     if (document.hidden) return;
     ensureManifest(!!force)
-      .then(function () {
-        rebuildQueue();
-        pumpRequests();
-      })
       .catch(function (error) {
         console.error('terrain streaming failed:', error);
         updateStatus('terrain disconnected');
@@ -958,6 +989,7 @@
         + (typeof glInitError !== 'undefined' && glInitError ? ':' + glInitError : ''))) + ' v' + lastWorldVersion
       + ' entities=' + lastSnapshot.entities.length
       + ' terrain=' + stream.loadedCoarse + '/' + total
+      + (stream.firstDraw === null ? '' : ' firstDraw=' + stream.firstDraw + 'ms')
       + ' visible=' + stream.visibleTiles
       + ' tris=' + stream.drawnTriangles
       + ' gpu=' + gpuMiB.toFixed(1) + 'MiB'
@@ -966,6 +998,37 @@
       + ' players=' + ((lastSnapshot.players || []).length));
   };
 
+  if (typeof document.createElement === 'function' && document.body && document.body.appendChild) {
+    const panel = document.createElement('details');
+    panel.style.cssText = 'position:fixed;right:12px;bottom:36px;z-index:10;background:#101b22e8;color:#bceadb;padding:7px 10px;font:12px monospace';
+    const title = document.createElement('summary');
+    title.textContent = 'Terrain';
+    const info = document.createElement('pre');
+    panel.appendChild(title);
+    panel.appendChild(info);
+    document.body.appendChild(panel);
+    let busy = false;
+    const refresh = async function () {
+      if (busy || !panel.open || document.hidden) return;
+      busy = true;
+      try {
+        const r = await fetch('/api/terrain/diagnostics?world=' + encodeURIComponent(worldEl.value || 'main'));
+        const d = await r.json();
+        const mib = n => (n / 1048576).toFixed(1);
+        info.textContent = !d.budget ? 'Legacy terrain' : [
+          'Scan   ' + d.scanned + '/' + d.total + '   baked ' + d.baked,
+          'Disk   ' + mib(d.disk) + ' MiB',
+          'Cache  ' + mib(d.bytes) + '/' + mib(d.budget) + ' MiB',
+          'Hits   ' + (100*d.hits/Math.max(1,d.hits+d.misses)).toFixed(1) + '%   misses ' + d.misses,
+          'Load   ' + (d.loadNanos/Math.max(1,d.loads)/1e6).toFixed(2) + ' ms   pending ' + d.queued,
+          'Dirty  ' + d.dirty + '   errors ' + d.errors
+        ].join('\n');
+      } catch (_) { info.textContent = 'Unavailable'; }
+      finally { busy = false; }
+    };
+    panel.addEventListener('toggle', refresh);
+    window.setInterval(refresh, 1500);
+  }
   window.addEventListener('beforeunload', resetStream);
   resetStream();
   scheduleTerrainSync(true);

@@ -11,7 +11,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * 外部镜像认领登记表：平台自动镜像（{@code EntityJoinLevelEvent}/{@code EntityLeaveLevelEvent}
  * 注册表 → 体热源 {@code mc:<uuid>}）与外部数据孪生之间的所有权边界。
  *
- * <p>背景：下游玩法模组（如 mwr 的导弹孪生）需要在 MC 实体卸载后用<strong>同一实体 id</strong>
+ * <p>背景：下游玩法模组需要在 MC 实体卸载后用<strong>同一实体 id</strong>
  * 继续在 LOD 世界维护位姿/热源/物理体（权威权切换，同一时间只有一方是权威）。若平台
  * 自动镜像仍在运行，leave 事件会把孪生刚接管的 {@code mc:<uuid>} 热源删除、join 事件会用
  * 陈旧 NBT 位姿覆盖孪生写入——双方对同一 id 双写打架。</p>

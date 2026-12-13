@@ -28,6 +28,16 @@ public final class AnvilTerrainLodBaker {
     }
 
     public static Optional<LodTerrainChunk> bakeChunk(String worldId, Path regionDirectory, int chunkX, int chunkZ) {
+        return snapshot(worldId,regionDirectory,chunkX,chunkZ,false).map(LodTerrainSnapshotParser::parseChunk);
+    }
+
+    public static Optional<LodTerrainSnapshot.Chunk> snapshot(String worldId, Path regionDirectory,
+            int chunkX, int chunkZ, boolean requireFull) {
+        return snapshot(worldId,regionDirectory,chunkX,chunkZ,requireFull,Map.of());
+    }
+
+    static Optional<LodTerrainSnapshot.Chunk> snapshot(String worldId, Path regionDirectory,
+            int chunkX, int chunkZ, boolean requireFull, Map<String,MaterialRule> registry) {
         Path regionFile = regionFile(regionDirectory, chunkX, chunkZ);
         if (!Files.isRegularFile(regionFile)) {
             return Optional.empty();
@@ -42,7 +52,9 @@ public final class AnvilTerrainLodBaker {
             if (!(root instanceof Map<?, ?> rootTag)) {
                 return Optional.empty();
             }
-            return parseChunk(worldId, chunkX, chunkZ, rootTag);
+            if (requireFull && !java.util.Set.of("full","minecraft:full").contains(
+                    String.valueOf(rootTag.get("Status")))) return Optional.empty();
+            return parseChunk(worldId, chunkX, chunkZ, rootTag,registry);
         } catch (IOException | RuntimeException ignored) {
             return Optional.empty();
         }
@@ -128,11 +140,11 @@ public final class AnvilTerrainLodBaker {
         }
     }
 
-    private static Optional<LodTerrainChunk> parseChunk(
+    private static Optional<LodTerrainSnapshot.Chunk> parseChunk(
             String worldId,
             int expectedChunkX,
             int expectedChunkZ,
-            Map<?, ?> rootTag
+            Map<?, ?> rootTag, Map<String,MaterialRule> registry
     ) {
         Map<?, ?> chunkTag = rootTag;
         Object oldLevel = rootTag.get("Level");
@@ -146,7 +158,7 @@ public final class AnvilTerrainLodBaker {
         }
         Object sectionsValue = chunkTag.containsKey("sections") ? chunkTag.get("sections") : chunkTag.get("Sections");
         if (!(sectionsValue instanceof List<?> rawSections)) {
-            return Optional.of(new LodTerrainChunk(worldId, chunkX, chunkZ, LodTerrainChunk.DEFAULT_CELL_SIZE, 0L, List.of()));
+            return Optional.empty();
         }
         List<LodTerrainSnapshot.Section> sections = new ArrayList<>();
         int minSectionY = Integer.MAX_VALUE;
@@ -161,10 +173,10 @@ public final class AnvilTerrainLodBaker {
             }
             minSectionY = Math.min(minSectionY, sectionY);
             maxSectionY = Math.max(maxSectionY, sectionY);
-            parseSection(sectionY, sectionTag).ifPresent(sections::add);
+            parseSection(sectionY, sectionTag,registry).ifPresent(sections::add);
         }
         if (minSectionY == Integer.MAX_VALUE) {
-            return Optional.of(new LodTerrainChunk(worldId, chunkX, chunkZ, LodTerrainChunk.DEFAULT_CELL_SIZE, 0L, List.of()));
+            return Optional.empty();
         }
         LodTerrainSnapshot.Chunk snapshot = new LodTerrainSnapshot.Chunk(
                 worldId,
@@ -174,27 +186,27 @@ public final class AnvilTerrainLodBaker {
                 (maxSectionY + 1) * SECTION_SIZE,
                 sections
         );
-        return Optional.of(LodTerrainSnapshotParser.parseChunk(snapshot));
+        return Optional.of(snapshot);
     }
 
-    private static Optional<LodTerrainSnapshot.Section> parseSection(int sectionY, Map<?, ?> sectionTag) {
+    private static Optional<LodTerrainSnapshot.Section> parseSection(int sectionY, Map<?, ?> sectionTag, Map<String,MaterialRule> registry) {
         Object blockStatesValue = sectionTag.containsKey("block_states")
                 ? sectionTag.get("block_states")
                 : sectionTag.get("BlockStates");
-        if (!(blockStatesValue instanceof Map<?, ?> blockStates)) {
-            return Optional.empty();
-        }
+        if (blockStatesValue==null) return Optional.empty(); // light-only section
+        if (!(blockStatesValue instanceof Map<?, ?> blockStates))
+            throw new IllegalArgumentException("unsupported block states");
         Object paletteValue = blockStates.containsKey("palette") ? blockStates.get("palette") : blockStates.get("Palette");
         if (!(paletteValue instanceof List<?> rawPalette) || rawPalette.isEmpty()) {
-            return Optional.empty();
+            throw new IllegalArgumentException("missing palette");
         }
         List<LodTerrainSnapshot.BlockMaterial> palette = new ArrayList<>(rawPalette.size());
         for (Object rawEntry : rawPalette) {
-            palette.add(materialFromPaletteEntry(rawEntry));
+            palette.add(materialFromPaletteEntry(rawEntry,registry));
         }
         long[] data = longArray(blockStates.containsKey("data") ? blockStates.get("data") : blockStates.get("Data"));
         byte[] materials = new byte[LodTerrainSnapshot.SECTION_VOLUME];
-        if (palette.size() == 1 || data.length == 0) {
+        if (palette.size() == 1) {
             byte material = LodTerrainSnapshot.materialCode(palette.get(0));
             for (int i = 0; i < materials.length; i++) {
                 materials[i] = material;
@@ -206,15 +218,16 @@ public final class AnvilTerrainLodBaker {
         }
         int bits = Math.max(4, ceilLog2(palette.size()));
         int valuesPerLong = Math.max(1, Long.SIZE / bits);
+        if ((long)data.length*valuesPerLong < LodTerrainSnapshot.SECTION_VOLUME)
+            throw new IllegalArgumentException("incomplete palette data");
         long mask = (1L << bits) - 1L;
         boolean onlyAir = true;
         for (int index = 0; index < LodTerrainSnapshot.SECTION_VOLUME; index++) {
             int longIndex = index / valuesPerLong;
             int bitOffset = (index % valuesPerLong) * bits;
             int paletteIndex = longIndex < data.length ? (int) ((data[longIndex] >>> bitOffset) & mask) : 0;
-            LodTerrainSnapshot.BlockMaterial material = paletteIndex >= 0 && paletteIndex < palette.size()
-                    ? palette.get(paletteIndex)
-                    : LodTerrainSnapshot.BlockMaterial.OTHER;
+            if (paletteIndex < 0 || paletteIndex >= palette.size()) throw new IllegalArgumentException("palette index");
+            LodTerrainSnapshot.BlockMaterial material = palette.get(paletteIndex);
             materials[index] = LodTerrainSnapshot.materialCode(material);
             if (material != LodTerrainSnapshot.BlockMaterial.AIR) {
                 onlyAir = false;
@@ -223,14 +236,22 @@ public final class AnvilTerrainLodBaker {
         return onlyAir ? Optional.empty() : Optional.of(new LodTerrainSnapshot.Section(sectionY, materials));
     }
 
-    private static LodTerrainSnapshot.BlockMaterial materialFromPaletteEntry(Object rawEntry) {
-        if (!(rawEntry instanceof Map<?, ?> entry)) {
-            return LodTerrainSnapshot.BlockMaterial.OTHER;
-        }
-        Object rawName = entry.get("Name");
-        if (!(rawName instanceof String name)) {
-            return LodTerrainSnapshot.BlockMaterial.OTHER;
-        }
+    /** Registry snapshot, detached from the game. Uniform blocks need only one value. */
+    public record MaterialRule(LodTerrainSnapshot.BlockMaterial fallback,
+            Map<Map<String,String>,LodTerrainSnapshot.BlockMaterial> variants) {
+        public MaterialRule { variants=Map.copyOf(variants); }
+    }
+
+    private static LodTerrainSnapshot.BlockMaterial materialFromPaletteEntry(Object rawEntry,
+            Map<String,MaterialRule> registry) {
+        if (!(rawEntry instanceof Map<?, ?> entry) || !(entry.get("Name") instanceof String name))
+            throw new IllegalArgumentException("bad palette entry");
+        MaterialRule rule=registry.get(name);
+        Object properties=entry.get("Properties");
+        if (rule!=null) return properties==null ? rule.fallback() :
+                rule.variants().getOrDefault(properties,rule.fallback());
+        if (properties instanceof Map<?,?> map && "true".equals(map.get("waterlogged")))
+            return LodTerrainSnapshot.BlockMaterial.FLUID;
         return classifyBlockName(name);
     }
 
@@ -252,18 +273,18 @@ public final class AnvilTerrainLodBaker {
     }
 
     private static boolean isUsuallyNonSolid(String id) {
-        return id.contains("grass")
+        return id.endsWith(":grass") || id.endsWith("_grass")
                 || id.contains("fern")
                 || id.contains("flower")
                 || id.contains("sapling")
-                || id.contains("mushroom")
+                || id.endsWith("_mushroom")
                 || id.contains("torch")
                 || id.contains("rail")
                 || id.contains("button")
                 || id.contains("lever")
                 || id.contains("pressure_plate")
                 || id.contains("carpet")
-                || id.contains("snow")
+                || id.endsWith(":snow")
                 || id.contains("vine")
                 || id.contains("roots")
                 || id.contains("kelp")
@@ -308,12 +329,16 @@ public final class AnvilTerrainLodBaker {
         int compression = file.readUnsignedByte();
         byte[] compressed = new byte[length - 1];
         file.readFully(compressed);
-        return switch (compression) {
-            case 1 -> new GZIPInputStream(new ByteArrayInputStream(compressed)).readAllBytes();
-            case 2 -> new InflaterInputStream(new ByteArrayInputStream(compressed)).readAllBytes();
-            case 3 -> compressed;
+        try (java.io.InputStream in = switch (compression) {
+            case 1 -> new GZIPInputStream(new ByteArrayInputStream(compressed));
+            case 2 -> new InflaterInputStream(new ByteArrayInputStream(compressed));
+            case 3 -> new ByteArrayInputStream(compressed);
             default -> throw new IOException("Unsupported Anvil chunk compression " + compression);
-        };
+        }) {
+            byte[] payload=in.readNBytes(16*1024*1024+1);
+            if (payload.length>16*1024*1024) throw new IOException("Oversized MCA payload");
+            return payload;
+        }
     }
 
     private static int intValue(Object value, int fallback) {
@@ -400,8 +425,11 @@ public final class AnvilTerrainLodBaker {
             return readPayload(type);
         }
 
+        private int depth;
+
         private Object readPayload(int type) throws IOException {
-            return switch (type) {
+            if (++depth>128) throw new IOException("Excessive tag depth");
+            Object value = switch (type) {
                 case TAG_BYTE -> input.readByte();
                 case TAG_SHORT -> input.readShort();
                 case TAG_INT -> input.readInt();
@@ -416,11 +444,19 @@ public final class AnvilTerrainLodBaker {
                 case TAG_LONG_ARRAY -> readLongArray();
                 default -> throw new IOException("Unknown NBT tag type " + type);
             };
+            depth--;
+            return value;
+        }
+
+        private int length(int elementSize) throws IOException {
+            int n = input.readInt();
+            if (n<0 || n>input.available()/elementSize) throw new IOException("Invalid NBT length");
+            return n;
         }
 
         private byte[] readByteArray() throws IOException {
-            int length = input.readInt();
-            byte[] values = new byte[Math.max(0, length)];
+            int length = length(1);
+            byte[] values = new byte[length];
             input.readFully(values);
             return values;
         }
@@ -428,8 +464,8 @@ public final class AnvilTerrainLodBaker {
         private List<Object> readList() throws IOException {
             int elementType = input.readUnsignedByte();
             int length = input.readInt();
-            if (length < 0) {
-                throw new IOException("Negative NBT list length");
+            if (length < 0 || length>input.available() || length>1000000) {
+                throw new IOException("Invalid NBT list length");
             }
             List<Object> values = new ArrayList<>(length);
             for (int i = 0; i < length; i++) {
@@ -456,8 +492,8 @@ public final class AnvilTerrainLodBaker {
         }
 
         private int[] readIntArray() throws IOException {
-            int length = input.readInt();
-            int[] values = new int[Math.max(0, length)];
+            int length = length(4);
+            int[] values = new int[length];
             for (int i = 0; i < values.length; i++) {
                 values[i] = input.readInt();
             }
@@ -465,8 +501,8 @@ public final class AnvilTerrainLodBaker {
         }
 
         private long[] readLongArray() throws IOException {
-            int length = input.readInt();
-            long[] values = new long[Math.max(0, length)];
+            int length = length(8);
+            long[] values = new long[length];
             for (int i = 0; i < values.length; i++) {
                 values[i] = input.readLong();
             }

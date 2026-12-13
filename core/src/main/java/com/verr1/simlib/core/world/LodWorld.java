@@ -5,6 +5,8 @@ import com.verr1.simlib.core.body.PhysicalCubeEntity;
 import com.verr1.simlib.core.body.PhysicalEntityPoseInput;
 import com.verr1.simlib.core.body.PhysicalEntityShapeInput;
 import com.verr1.simlib.core.body.PhysicalEntitySurfacePatchInput;
+import com.verr1.simlib.core.body.PhysicalEntityBlockPatchInput;
+import com.verr1.simlib.core.body.BodyBlockGrid;
 import com.verr1.simlib.core.infrared.IrDecoySource;
 import com.verr1.simlib.core.infrared.IrFrameTiming;
 import com.verr1.simlib.core.infrared.IrLatencyCompensation;
@@ -219,6 +221,24 @@ public final class LodWorld {
     private final Set<Long> terrainRegionsResident = ConcurrentHashMap.newKeySet();
     /** Serializes region-resident backfill (disk IO) across worker and query threads. */
     private final Object regionResidentLock = new Object();
+    private volatile TerrainStore terrainPages;
+
+    public TerrainStore terrainPages() { return terrainPages; }
+
+    synchronized TerrainStore openPages(LodTerrainFileStore files, java.nio.file.Path source) {
+        if (terrainPages == null) {
+            terrainPages = new TerrainStore(worldId,files,this::pagesChanged);
+            pagesChanged();
+            terrainPages.start(source);
+        } else terrainPages.startBaker(source);
+        return terrainPages;
+    }
+
+    private void pagesChanged() {
+        terrainOcclusionCache = null;
+        markTerrainChanged();
+    }
+
     private volatile FlatHeightField terrainHeightField = FlatHeightField.empty();
     private final ConcurrentMap<String, Long> terrainChunkChangeVersions = new ConcurrentHashMap<>();
     private final Runnable onChanged;
@@ -829,9 +849,15 @@ public final class LodWorld {
         return sensorMaterials.get(id);
     }
 
+    private void forgetBlockInput(String id) {
+        var state = physicalEntitySurfaceStates.get(id);
+        if (state != null && state.grid != null) physicalEntitySurfaceStates.remove(id, state);
+    }
+
     public void putPhysicalEntity(PhysicalCubeEntity entity) {
         Objects.requireNonNull(entity, "entity");
         PhysicalCubeEntity mappedEntity = mapPhysicalInput(entity);
+        forgetBlockInput(entity.entityId());
         PhysicalCubeEntity previous = physicalEntities.get(entity.entityId());
         if (!samePhysicalEntity(mappedEntity, previous)) {
             long poseNanos = System.nanoTime();
@@ -873,11 +899,42 @@ public final class LodWorld {
         }
     }
 
+    /** Immutable local geometry. Poses never change the coordinate system of the grid. */
+    public Optional<BodyBlockGrid> physicalEntityBlocks(String entityId) {
+        var state = physicalEntitySurfaceStates.get(entityId);
+        return state == null ? Optional.empty() : Optional.ofNullable(state.grid);
+    }
+
+    /** Apply on the world writer. Returns the immutable derived face list for diagnostics. */
+    public List<ExposedGridFace> applyPhysicalEntityBlockPatch(PhysicalEntityBlockPatchInput input,
+                                                              PhysicalEntityPoseInput pose) {
+        String id = input.entityId();
+        if (pose != null && !id.equals(pose.entityId()))
+            throw new IllegalArgumentException("block patch and pose entity ids must match");
+        var state = physicalEntitySurfaceStates.get(id);
+        var previous = state == null || state.grid == null ? BodyBlockGrid.EMPTY : state.grid;
+        var update = previous.apply(input);
+        if (update.grid().size() == 0) {
+            if (previous.size() != 0) removePhysicalEntity(id);
+            return List.of();
+        }
+        // A face-only entity has no recoverable interior. Start a fresh block model.
+        if (state != null && state.grid == null) physicalEntitySurfaceStates.remove(id);
+        applySurfaceDelta(update.surface(), pose, update.grid());
+        PhysicalCubeEntity entity = physicalEntities.get(id);
+        return entity == null ? List.of() : entity.rawFaces();
+    }
+
     public void applyPhysicalEntitySurfacePatch(PhysicalEntitySurfacePatchInput input) {
         applyPhysicalEntitySurfacePatch(input, null);
     }
 
     public void applyPhysicalEntitySurfacePatch(PhysicalEntitySurfacePatchInput input, PhysicalEntityPoseInput pose) {
+        applySurfaceDelta(input, pose, null);
+    }
+
+    private void applySurfaceDelta(PhysicalEntitySurfacePatchInput input, PhysicalEntityPoseInput pose,
+                                   BodyBlockGrid grid) {
         Objects.requireNonNull(input, "input");
         if (pose != null && !input.entityId().equals(pose.entityId())) {
             throw new IllegalArgumentException("surface patch and pose entity ids must match");
@@ -896,8 +953,10 @@ public final class LodWorld {
                 input.textureResolution(),
                 input.textureLodResolutions()
         );
+        // A scan frontier can hide thousands of faces together. Recompute each LOD once
+        // instead of replaying the same shared texels once per removed face.
         boolean changed = rebuild;
-        if (rebuild) {
+        if (rebuild || (grid != null && input.removeFaces().size() >= 64)) {
             for (ExposedGridFaceKey key : input.removeFaces()) {
                 changed |= state.removeFaceOnly(key);
             }
@@ -913,7 +972,21 @@ public final class LodWorld {
                 changed |= state.upsert(face);
             }
         }
+        boolean gridChanged = state.grid != grid;
+        state.grid = grid;
+        if (grid != null && state.faces.isEmpty()) {
+            // A grid of decorations may exist without a solid surface. Never emit a box for it.
+            if (physicalEntities.remove(input.entityId()) != null) {
+                physicalEntityPoseNanos.remove(input.entityId());
+                trajectoryHistory.remove(input.entityId());
+                markEntityStaticChanged();
+                markDynamicChanged();
+            } else if (gridChanged) markChanged();
+            return;
+        }
         if (!changed) {
+            if (gridChanged) markChanged();
+            if (grid != null && pose != null) updatePhysicalEntityPose(pose);
             return;
         }
         PhysicalCubeEntity previous = physicalEntities.get(input.entityId());
@@ -1037,6 +1110,7 @@ public final class LodWorld {
             if (entityId.startsWith(entityIdPrefix)
                     && !nextEntities.containsKey(entityId)
                     && physicalEntities.remove(entityId) != null) {
+                forgetBlockInput(entityId);
                 physicalEntityPoseNanos.remove(entityId);
                 trajectoryHistory.remove(entityId);
                 radarSignatureProxyEntities.remove(entityId);
@@ -1045,6 +1119,7 @@ public final class LodWorld {
             }
         }
         for (Map.Entry<String, PhysicalCubeEntity> entry : nextEntities.entrySet()) {
+            forgetBlockInput(entry.getKey());
             PhysicalCubeEntity previous = physicalEntities.get(entry.getKey());
             if (!samePhysicalEntity(entry.getValue(), previous)) {
                 physicalEntities.put(entry.getKey(), entry.getValue().copy());
@@ -1075,6 +1150,7 @@ public final class LodWorld {
             if (entityId != null
                     && entityId.startsWith(entityIdPrefix)
                     && physicalEntities.remove(entityId) != null) {
+                forgetBlockInput(entityId);
                 physicalEntityPoseNanos.remove(entityId);
                 trajectoryHistory.remove(entityId);
                 radarSignatureProxyEntities.remove(entityId);
@@ -1086,6 +1162,7 @@ public final class LodWorld {
             if (!entity.entityId().startsWith(entityIdPrefix)) {
                 continue;
             }
+            forgetBlockInput(entity.entityId());
             PhysicalCubeEntity mappedEntity = mapPhysicalInput(entity);
             PhysicalCubeEntity previous = physicalEntities.get(mappedEntity.entityId());
             if (!samePhysicalEntity(mappedEntity, previous)) {
@@ -1312,14 +1389,17 @@ public final class LodWorld {
     }
 
     public boolean terrainChunkLoaded(int chunkX, int chunkZ) {
+        if (terrainPages != null) return terrainPages.resident(chunkX,chunkZ);
         return terrainChunks.containsKey(terrainChunkKey(chunkX, chunkZ));
     }
 
     public boolean terrainChunkDataExists(int chunkX, int chunkZ, LodTerrainFileStore store) {
+        if (terrainPages!=null) return terrainPages.recorded(chunkX,chunkZ);
         return terrainChunkLoaded(chunkX, chunkZ) || store.exists(worldId, chunkX, chunkZ);
     }
 
     public boolean loadTerrainChunk(int chunkX, int chunkZ, LodTerrainFileStore store) {
+        if (terrainPages != null) return terrainPages.resident(chunkX,chunkZ) || terrainPages.prefetch(chunkX,chunkZ);
         if (terrainChunkLoaded(chunkX, chunkZ)) {
             return true;
         }
@@ -1338,6 +1418,7 @@ public final class LodWorld {
      * that only came from disk backfill is still re-snapshotted once the game loads it.
      */
     public boolean terrainChunkLiveSnapshotted(int chunkX, int chunkZ) {
+        if (terrainPages != null) return terrainPages.live(chunkX,chunkZ);
         return terrainLiveChunks.contains(terrainChunkKey(chunkX, chunkZ));
     }
 
@@ -1381,6 +1462,7 @@ public final class LodWorld {
      * read, then stays resident.
      */
     public TerrainCompactResult compactTerrainMemory(LodTerrainFileStore store) {
+        if (terrainPages != null) return new TerrainCompactResult(terrainPages.compact(),0);
         Objects.requireNonNull(store, "store");
         // Group memory chunks by region so each region header is read once, then persist
         // the chunks with no region-file entry.
@@ -1582,6 +1664,7 @@ public final class LodWorld {
         if (!worldId.equals(chunk.worldId())) {
             throw new IllegalArgumentException("chunk worldId does not match world");
         }
+        if (terrainPages!=null) { terrainPages.putLegacy(chunk); return; }
         LodTerrainChunk shell = LodTerrainShell.extract(chunk, (chunkX, chunkZ) -> {
             if (chunkX == chunk.chunkX() && chunkZ == chunk.chunkZ()) {
                 return Optional.of(chunk);
@@ -1606,6 +1689,10 @@ public final class LodWorld {
     public void putTerrainChunkSnapshot(LodTerrainSnapshot.Chunk snapshot, LodTerrainFileStore store) {
         if (!worldId.equals(snapshot.worldId())) {
             throw new IllegalArgumentException("snapshot worldId does not match world");
+        }
+        if (!Boolean.getBoolean("simlib.terrain.legacy")) {
+            openPages(store,null).put(snapshot.chunkX(),snapshot.chunkZ(),TerrainChunkData.from(snapshot));
+            return;
         }
         putTerrainChunk(LodTerrainSnapshotParser.parseChunk(snapshot), store);
     }
@@ -1667,6 +1754,7 @@ public final class LodWorld {
     }
 
     public void putTerrainCell(LodTerrainCell cell, LodTerrainFileStore store) {
+        if (terrainPages!=null) { terrainPages.putLegacy(cell); return; }
         String key = terrainChunkKey(cell.chunkX(), cell.chunkZ());
         LodTerrainChunk current = terrainChunks.get(key);
         if (current == null) {
@@ -1731,6 +1819,13 @@ public final class LodWorld {
         if (!worldId.equals(snapshot.worldId())) {
             throw new IllegalArgumentException("snapshot worldId does not match world");
         }
+        if (terrainPages != null) {
+            int sy = snapshot.cellY() >> 2;
+            var section = snapshot.sections().stream().filter(s -> s.sectionY()==sy).findFirst()
+                    .orElseGet(() -> new LodTerrainSnapshot.Section(sy,new byte[4096]));
+            terrainPages.replace(snapshot.chunkX(),snapshot.chunkZ(),section);
+            return;
+        }
         putTerrainCell(LodTerrainSnapshotParser.parseCell(snapshot), store);
     }
 
@@ -1741,6 +1836,10 @@ public final class LodWorld {
     }
 
     public void clear() {
+        if (terrainPages != null) {
+            terrainPages.close();
+            terrainPages = null;
+        }
         blocks.clear();
         glowingBoxes.clear();
         physicalEntities.clear();
@@ -1895,9 +1994,9 @@ public final class LodWorld {
         // One probe-cloud cache per batch: every query in the batch shares this capture
         // snapshot, so each entity's seeker-independent probe geometry is computed once.
         IrProbeCloudCache probeClouds = new IrProbeCloudCache();
-        return LodParallelism.mapOrderedCostAware(
+        // Divide seekers by the actual pool size; each worker processes its group in order.
+        return LodParallelism.mapOrderedCostAwareByWorker(
                 queries,
-                8,
                 8,
                 COST_AWARE_PARALLEL ? query -> (query.width() * query.height() + 512) / 256 : null,
                 LodParallelism.workerCount() * 2,
@@ -1979,7 +2078,9 @@ public final class LodWorld {
                 .comparingInt(LodWorld::renderPriority)
                 .thenComparing(PhysicalCubeEntity::entityId));
         List<LodTerrainCell> terrain = includeTerrain ? new ArrayList<>() : List.of();
-        if (includeTerrain) {
+        if (includeTerrain && terrainPages!=null) {
+            terrain.addAll(terrainCellsPage(0,0,Double.POSITIVE_INFINITY,Integer.MAX_VALUE).cells());
+        } else if (includeTerrain) {
             for (LodTerrainChunk chunk : terrainChunks.values()) {
                 terrain.addAll(chunk.cells());
             }
@@ -2013,7 +2114,21 @@ public final class LodWorld {
         if (maxCells <= 0) {
             return new LodTerrainSnapshot.Page(List.of(), false);
         }
-        List<LodTerrainCell> selected = new ArrayList<>(maxCells);
+        List<LodTerrainCell> selected = new ArrayList<>(Math.min(4096,maxCells));
+        if (terrainPages!=null) {
+            var pages=terrainPages;
+            boolean[] more={false};
+            pages.capture().tree.visit((cx,cz,p) -> {
+                if (more[0] || p.data()==null || p.min()>p.max()) return;
+                if (Math.abs(cx*16.0+8-x)>radius+8 || Math.abs(cz*16.0+8-z)>radius+8) return;
+                for (var cell : TerrainLegacy.reduce(worldId,cx,cz,p.data()).cells()) {
+                    if (!terrainCellInRange(cell,x,z,radius)) continue;
+                    if (selected.size()==maxCells) { more[0]=true; break; }
+                    selected.add(cell);
+                }
+            });
+            return new LodTerrainSnapshot.Page(selected,more[0]);
+        }
         boolean truncated = false;
         Iterable<LodTerrainCell> candidates = terrainCellCandidates(x, z, radius);
         for (LodTerrainCell cell : candidates) {
@@ -2039,6 +2154,7 @@ public final class LodWorld {
         if (maxChunks <= 0) {
             return new LodTerrainSnapshot.ChunkInfoPage(List.of(), false);
         }
+        if (terrainPages!=null) return terrainPages.infos(x,z,radius,maxChunks,true);
         List<LodTerrainSnapshot.ChunkInfo> selected = new ArrayList<>();
         Iterable<LodTerrainChunk> candidates = terrainChunkCandidates(x, z, radius);
         for (LodTerrainChunk chunk : candidates) {
@@ -2066,10 +2182,15 @@ public final class LodWorld {
     }
 
     public Optional<LodTerrainChunk> terrainChunk(int chunkX, int chunkZ) {
+        if (terrainPages!=null) return terrainPages.legacyView(chunkX,chunkZ,false);
         return Optional.ofNullable(terrainChunks.get(terrainChunkKey(chunkX, chunkZ)));
     }
 
     public Optional<LodTerrainChunk> terrainChunk(int chunkX, int chunkZ, boolean full, LodTerrainFileStore store) {
+        if (terrainPages!=null) {
+            var reduced=terrainPages.legacyView(chunkX,chunkZ,true);
+            return full ? reduced : reduced.map(c -> LodTerrainShell.extract(c,(x,z) -> Optional.empty()));
+        }
         if (full) {
             return store.load(worldId, chunkX, chunkZ).or(() -> terrainChunk(chunkX, chunkZ));
         }
@@ -2120,10 +2241,11 @@ public final class LodWorld {
     }
 
     public int terrainChunkCount() {
-        return terrainChunks.size();
+        return terrainPages==null ? terrainChunks.size() : terrainPages.count(Integer.MAX_VALUE,true);
     }
 
     public int terrainCellCount() {
+        if (terrainPages!=null) return terrainPages.residentBricks();
         int count = 0;
         for (LodTerrainChunk chunk : terrainChunks.values()) {
             count += chunk.cells().size();
@@ -2133,6 +2255,23 @@ public final class LodWorld {
 
     /** Highest occupied terrain surface near an XZ position, or NaN when no terrain is loaded there. */
     public double terrainTopY(double worldX, double worldZ, double searchRadius) {
+        TerrainStore store = terrainPages;
+        if (store != null) {
+            var tree = store.capture().tree;
+            int cx = (int)Math.floor(worldX), cz = (int)Math.floor(worldZ);
+            int radius = (int)Math.ceil(Math.max(0,searchRadius));
+            int highest = Integer.MIN_VALUE;
+            for (int z=cz-radius;z<=cz+radius;z++) for (int x=cx-radius;x<=cx+radius;x++) {
+                var p=tree.page(x>>4,z>>4);
+                if (p==null || p.max()<=highest) continue;
+                if (p.data()==null) { store.prefetch(x>>4,z>>4); continue; }
+                for (int y=p.max();y>=p.min() && y>highest;y--) {
+                    int m=p.data().material(x,y,z);
+                    if (m>0 && m<=3) { highest=y; break; }
+                }
+            }
+            return highest==Integer.MIN_VALUE ? Double.NaN : highest+1.0;
+        }
         FlatHeightField field = terrainHeightField;
         if (field.isEmpty() || !Double.isFinite(worldX) || !Double.isFinite(worldZ)) {
             return Double.NaN;
@@ -2787,9 +2926,7 @@ public final class LodWorld {
     /**
      * Drops all per-seeker bookkeeping for one seeker id (search tick counter, latency
      * estimate, cached search contacts). Called when a seeker context is torn down —
-     * controller removal, HUD player logout — so long-lived worlds do not accumulate
-     * dead seeker ids (e.g. {@code hud-search:<uuid>} / {@code hud-ir:<uuid>} of players
-     * that left the server).
+     * including controller removal – so long-lived worlds do not accumulate stale ids.
      */
     public void clearSeekerState(String seekerId) {
         Objects.requireNonNull(seekerId, "seekerId");
@@ -3058,7 +3195,9 @@ public final class LodWorld {
             if (cache != null && cache.version() == currentTerrainVersion) {
                 return cache.index();
             }
-            HybridTerrainIndex index = terrainHeightField.isEmpty()
+            HybridTerrainIndex index = terrainPages != null
+                    ? new HybridTerrainIndex(terrainPages.capture())
+                    : terrainHeightField.isEmpty()
                     ? HybridTerrainIndex.empty()
                     : HybridTerrainIndex.buildFromField(terrainHeightField);
             terrainOcclusionCache = new HybridTerrainCache(currentTerrainVersion, index);
@@ -3367,6 +3506,7 @@ public final class LodWorld {
     }
 
     private static final class PhysicalEntitySurfaceState {
+        private volatile BodyBlockGrid grid;
         private BodyBounds bounds;
         private int textureResolution;
         private List<Integer> textureLodResolutions;

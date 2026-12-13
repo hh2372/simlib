@@ -11,7 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Regression guard for the live-preview lock oscillation root cause (2026-08-18): the
+ * Regression guard for the live-preview lock oscillation root cause: the
  * missile's mirrored body entity must never outrun the missile through pose
  * extrapolation. A nonzero mirror velocity lets the capture-time extrapolation push the
  * ghost body up to one tick of flight ahead of the seeker, dead ahead along the nose,

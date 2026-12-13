@@ -43,11 +43,12 @@ public final class RadarQueryEngine {
     public static RadarQueryResult query(
             RadarQuery query,
             RadarTargetIndex targetIndex,
-            GeometryPropagationService propagation,
+            GeometryPropagationService sharedPropagation,
             long radarVersion,
             RadarVisibilityCache visibilityCache,
             boolean progressiveCache
     ) {
+        GeometryPropagationService propagation = sharedPropagation.queryScope();
         Vec3d forward = normalizeOrDefault(query.forward(), new Vec3d(0.0, 0.0, 1.0));
         List<RadarTargetIndex.Target> indexedCandidates = targetIndex.candidates(query.origin(), query.maxRange());
         PriorityQueue<Candidate> selected = new PriorityQueue<>(
@@ -95,7 +96,7 @@ public final class RadarQueryEngine {
         // Moving physical entities cannot reuse visibility across frames because their
         // effective pose changes without a dynamic-version bump. Keep one local cache so
         // the returned-ray refinement can still reuse the first pass within this query.
-        RadarVisibilityCache activeCache = progressiveCache
+        RadarVisibilityCache activeCache = progressiveCache && !propagation.pagedTerrain()
                 ? visibilityCache
                 : new RadarVisibilityCache();
         double baseNoise = receiverNoise(query, propagation.sensorNoiseSeed());
@@ -148,7 +149,7 @@ public final class RadarQueryEngine {
                 detections,
                 new SensorMeasurementQuality(
                         budgetExhausted, coverage, confidence,
-                        totalRaysUsed, query.maxOcclusionRays()
+                        totalRaysUsed, query.maxOcclusionRays(), propagation.terrainComplete()
                 ),
                 rangeProfile
         );

@@ -6,6 +6,9 @@ import com.verr1.simlib.core.math.Vec3d;
 import com.verr1.simlib.core.body.PhysicalEntityPoseInput;
 import com.verr1.simlib.core.body.PhysicalEntityShapeInput;
 import com.verr1.simlib.core.body.PhysicalEntitySurfacePatchInput;
+import com.verr1.simlib.core.body.PhysicalEntityBlockPatchInput;
+import com.verr1.simlib.core.body.BodyBlockGrid;
+import com.verr1.simlib.core.surface.ExposedGridFace;
 import com.verr1.simlib.core.debug.GuidedEntityTrailStore;
 import com.verr1.simlib.core.debug.IrDebugTraceRecorder;
 import com.verr1.simlib.core.infrared.IrDecoySource;
@@ -74,6 +77,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 public final class LodWorldEngine implements AutoCloseable {
     private final ConcurrentMap<String, LodWorld> worlds = new ConcurrentHashMap<>();
+    private volatile boolean closed;
     private final AtomicLong version = new AtomicLong();
     private final Object versionMonitor = new Object();
     private final double defaultCellSize;
@@ -102,6 +106,16 @@ public final class LodWorldEngine implements AutoCloseable {
         return terrainFileStore;
     }
 
+    /** Opens the 1m directory asynchronously. A null source disables MCA ingestion. */
+    public TerrainStore openTerrain(String worldId, Path source) {
+        return world(worldId).openPages(terrainFileStore,source);
+    }
+
+    public TerrainStore terrainPages(String worldId) {
+        LodWorld world = worlds.get(worldId);
+        return world == null ? null : world.terrainPages();
+    }
+
     public Path terrainRoot() {
         return terrainFileStore.root();
     }
@@ -114,12 +128,19 @@ public final class LodWorldEngine implements AutoCloseable {
      */
     public LodWorld world(String worldId) {
         Objects.requireNonNull(worldId, "worldId");
-        return worlds.computeIfAbsent(worldId, id -> new LodWorld(id, defaultCellSize, this::markChanged));
+        var existing=worlds.get(worldId);
+        if (existing!=null && !closed) return existing;
+        synchronized (this) {
+            if (closed) throw new IllegalStateException("Closed world session");
+            return worlds.computeIfAbsent(worldId, id -> new LodWorld(id, defaultCellSize, this::markChanged));
+        }
     }
 
     public void removeWorld(String worldId) {
         guidedEntityTrails.clearWorld(worldId);
-        if (worlds.remove(worldId) != null) {
+        LodWorld removed = worlds.remove(worldId);
+        if (removed != null) {
+            if (removed.terrainPages() != null) removed.terrainPages().close();
             markChanged();
         }
     }
@@ -209,7 +230,9 @@ public final class LodWorldEngine implements AutoCloseable {
     }
 
     public void clear() {
+        for (var world : worlds.values()) if (world.terrainPages()!=null) world.terrainPages().close();
         worlds.clear();
+        terrainRegionBakeCursors.clear();
         guidedEntityTrails.clear();
         markChanged();
     }
@@ -291,6 +314,7 @@ public final class LodWorldEngine implements AutoCloseable {
      * immutable query snapshots should be rebuilt and the query retried once.
      */
     public int backfillPersistedTerrainAlongSegment(String worldId, Vec3d origin, Vec3d target) {
+        if (terrainPages(worldId) != null) return 0;
         return world(worldId).backfillPersistedTerrainAlongSegment(origin, target, terrainFileStore);
     }
 
@@ -309,6 +333,11 @@ public final class LodWorldEngine implements AutoCloseable {
     }
 
     public boolean bakeTerrainChunkFromRegion(String worldId, Path regionDirectory, int chunkX, int chunkZ) {
+        if (!Boolean.getBoolean("simlib.terrain.legacy")) {
+            var page=AnvilTerrainLodBaker.snapshot(worldId,regionDirectory,chunkX,chunkZ,true);
+            page.ifPresent(this::putTerrainChunkSnapshot);
+            return page.isPresent();
+        }
         Optional<LodTerrainChunk> chunk = AnvilTerrainLodBaker.bakeChunk(worldId, regionDirectory, chunkX, chunkZ);
         chunk.ifPresent(value -> world(worldId).putTerrainChunk(value, terrainFileStore));
         return chunk.isPresent();
@@ -340,6 +369,11 @@ public final class LodWorldEngine implements AutoCloseable {
             }
             candidates.add(chunk);
         }
+        if (!Boolean.getBoolean("simlib.terrain.legacy")) {
+            for (var chunk:candidates)
+                if (bakeTerrainChunkFromRegion(worldId,regionDirectory,chunk.chunkX(),chunk.chunkZ())) baked++;
+            return new RegionBakeResult(baked,!cursor.hasNext());
+        }
         List<Optional<LodTerrainChunk>> bakedChunks = LodParallelism.mapOrdered(
                 candidates,
                 2,
@@ -359,11 +393,25 @@ public final class LodWorldEngine implements AutoCloseable {
         return new RegionBakeResult(baked, !cursor.hasNext());
     }
 
+    private boolean usePages(String worldId) {
+        return terrainPages(worldId)!=null || (!Boolean.getBoolean("simlib.terrain.legacy")
+                && java.nio.file.Files.isDirectory(terrainRoot()
+                .resolve(worldId.replaceAll("[^A-Za-z0-9_-]","_")).resolve("v3")));
+    }
+
+    private int openStoredPages(String worldId,int radius) {
+        TerrainStore store=openTerrain(worldId,null);
+        store.directoryReady().join();
+        return store.count(radius,false);
+    }
+
     public int loadCachedTerrainChunks(String worldId) {
+        if (usePages(worldId)) return openStoredPages(worldId,Integer.MAX_VALUE);
         return world(worldId).loadTerrainChunks(terrainFileStore.loadWorld(worldId), terrainFileStore);
     }
 
     public int loadCachedTerrainChunksInRadius(String worldId, int chunkRadius) {
+        if (usePages(worldId)) return openStoredPages(worldId,chunkRadius);
         List<LodTerrainChunk> allChunks = terrainFileStore.loadWorld(worldId);
         List<LodTerrainChunk> filtered = new ArrayList<>();
         for (LodTerrainChunk chunk : allChunks) {
@@ -375,6 +423,7 @@ public final class LodWorldEngine implements AutoCloseable {
     }
 
     public int loadCachedTerrainChunksInBlockRadius(String worldId, int blockRadius) {
+        if (usePages(worldId)) return openStoredPages(worldId,blockRadius/16);
         List<LodTerrainChunk> allChunks = terrainFileStore.loadWorld(worldId);
         List<LodTerrainChunk> filtered = new ArrayList<>();
         for (LodTerrainChunk chunk : allChunks) {
@@ -405,6 +454,16 @@ public final class LodWorldEngine implements AutoCloseable {
 
     public void registerPhysicalEntityShape(String worldId, PhysicalEntityShapeInput input) {
         world(worldId).registerPhysicalEntityShape(input);
+    }
+
+    public List<ExposedGridFace> applyPhysicalEntityBlockPatch(
+            String worldId, PhysicalEntityBlockPatchInput input, PhysicalEntityPoseInput pose) {
+        return world(worldId).applyPhysicalEntityBlockPatch(input, pose);
+    }
+
+    public Optional<BodyBlockGrid> physicalEntityBlocks(String worldId, String entityId) {
+        var current = worlds.get(worldId);
+        return current == null ? Optional.empty() : current.physicalEntityBlocks(entityId);
     }
 
     public void applyPhysicalEntitySurfacePatch(String worldId, PhysicalEntitySurfacePatchInput input) {
@@ -711,6 +770,10 @@ public final class LodWorldEngine implements AutoCloseable {
     public LodTerrainSnapshot.ChunkInfoPage terrainChunkInfoPageIncludingStored(String worldId, double x, double z, double radius, int maxChunks) {
         if (maxChunks <= 0) {
             return new LodTerrainSnapshot.ChunkInfoPage(java.util.List.of(), false);
+        }
+        TerrainStore pages = terrainPages(worldId);
+        if (pages != null) {
+            return pages.infos(x,z,radius,maxChunks,false);
         }
         Map<String, LodTerrainSnapshot.ChunkInfo> byKey = new LinkedHashMap<>();
         LodWorld world = worlds.get(worldId);
@@ -1068,6 +1131,12 @@ public final class LodWorldEngine implements AutoCloseable {
             return List.of();
         }
         LodWorld world = world(worldId);
+        if (world.terrainPages()!=null) {
+            List<LodTerrainChunk> result=new ArrayList<>();
+            for (var info:requested)
+                world.terrainPages().legacyView(info.chunkX(),info.chunkZ(),true).ifPresent(result::add);
+            return result;
+        }
         Map<String, LodTerrainChunk> storedByKey = new LinkedHashMap<>();
         for (LodTerrainChunk chunk : terrainFileStore.loadMany(worldId, requested)) {
             storedByKey.put(chunk.chunkX() + "," + chunk.chunkZ(), chunk);
@@ -1101,7 +1170,7 @@ public final class LodWorldEngine implements AutoCloseable {
         return dx * dx + dz * dz <= radius * radius;
     }
 
-    private static double terrainChunkInfoDistanceSq(LodTerrainSnapshot.ChunkInfo info, double x, double z) {
+    static double terrainChunkInfoDistanceSq(LodTerrainSnapshot.ChunkInfo info, double x, double z) {
         if (Double.isNaN(x) || Double.isNaN(z)) {
             return 0.0;
         }
@@ -1157,8 +1226,8 @@ public final class LodWorldEngine implements AutoCloseable {
 
     @Override
     public void close() {
-        guidedEntityTrails.clear();
-        terrainFileStore.close();
+        synchronized (this) { closed=true; }
+        try { clear(); } finally { terrainFileStore.close(); }
     }
 
     public record Stats(

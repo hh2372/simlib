@@ -4,13 +4,14 @@
 package com.verr1.simlib.forge;
 
 import com.verr1.simlib.core.SimlibCore;
+import com.verr1.simlib.core.world.ChunkScanCursor;
 import com.verr1.simlib.core.world.LodWorldEngine;
 import com.verr1.simlib.core.body.BodyBounds;
 import com.verr1.simlib.core.surface.ExposedGridFace;
-import com.verr1.simlib.core.surface.ExposedGridFaceKey;
 import com.verr1.simlib.core.infrared.InfraredThermalModel;
 import com.verr1.simlib.core.body.PhysicalEntityPoseInput;
-import com.verr1.simlib.core.body.PhysicalEntitySurfacePatchInput;
+import com.verr1.simlib.core.body.PhysicalEntityBlockPatchInput;
+import com.verr1.simlib.core.body.PhysicalEntityBlockPatchInput.Builder;
 import com.verr1.simlib.core.radar.RadarRwrAlert;
 import com.verr1.simlib.core.radar.RadarRwrReceiver;
 import com.verr1.simlib.core.radar.RadarRwrReceiverMarker;
@@ -22,7 +23,6 @@ import com.verr1.simlib.core.surface.SurfaceFacePatchBuilder;
 import com.verr1.simlib.core.surface.SurfacePatchAudit;
 import com.verr1.simlib.core.math.Matrix3d;
 import com.verr1.simlib.core.math.Vec3d;
-import com.verr1.simlib.core.signal.SensorFace;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -33,13 +33,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceLocation;
@@ -51,7 +49,6 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelAccessor;
 import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import org.joml.Matrix4dc;
@@ -77,8 +74,7 @@ public final class VsShipSurfaceTracker {
     private static final int TEXTURE_RESOLUTION = 64;
     private static final int MAX_CHANGES_PER_TICK = 256;
     private static final int MAX_SCAN_BLOCKS_PER_TICK = 8192;
-    private static final int MAX_SCAN_FACES_PER_PATCH = 8192;
-    private static final long MAX_SCAN_NANOS_PER_TICK = TimeUnit.MILLISECONDS.toNanos(4);
+    private static final int MAX_SCAN_EDITS_PER_PATCH = 8192;
     private static final int DEBUG_EVENT_LIMIT = 8192;
     private static final ConcurrentLinkedQueue<BlockChange> CHANGES = new ConcurrentLinkedQueue();
     /** Deduplicates the Mixin + Forge-event reports for the same shipyard block. */
@@ -131,6 +127,7 @@ public final class VsShipSurfaceTracker {
         CHANGES.clear();
         QUEUED_CHANGE_KEYS.clear();
         STATES.clear();
+        LOADED_YARD.clear();
         SHIPYARD_CHUNKS.clear();
         MISSING_SHIPYARD_CHUNKS.clear();
         LATEST_POSES.set(null);
@@ -198,6 +195,10 @@ public final class VsShipSurfaceTracker {
     }
 
     public static void tick(MinecraftServer server) {
+        tick(server, 500_000L);
+    }
+
+    static long tick(MinecraftServer server, long budgetNanos) {
         SHIPYARD_CHUNKS.clear();
         MISSING_SHIPYARD_CHUNKS.clear();
         if (++discoverTicks >= SHIP_DISCOVERY_TICK_INTERVAL) {
@@ -205,14 +206,17 @@ public final class VsShipSurfaceTracker {
             VsShipSurfaceTracker.discoverShips(server);
             VsShipSurfaceTracker.syncTargetAttributes(server);
         }
-        VsShipSurfaceTracker.processChanges();
-        VsShipSurfaceTracker.processScans();
+        long start = System.nanoTime();
+        processChanges(start + budgetNanos / 2);
+        if (System.nanoTime() - start < budgetNanos) processScans(start + budgetNanos);
+        long elapsed = System.nanoTime() - start;
         VsShipSurfaceTracker.syncPoses();
         VsShipSurfaceTracker.syncRwrReceivers(server);
         if (++rwrTicks >= RWR_ALERT_TICK_INTERVAL) {
             rwrTicks = 0;
             VsShipSurfaceTracker.evaluateRwrAlerts();
         }
+        return elapsed;
     }
 
     public static Stats stats() {
@@ -513,79 +517,75 @@ public final class VsShipSurfaceTracker {
         return faceCount == 0 ? 0.0 : temperatureTotal / faceCount;
     }
 
-    private static void processChanges() {
-        BlockChange change;
-        int processed = 0;
-        while (processed < MAX_CHANGES_PER_TICK && (change = CHANGES.poll()) != null) {
-            ++processed;
+    private record Edits(Ship ship, List<BlockChange> changes) {}
+
+    private static void processChanges(long deadline) {
+        if (CHANGES.isEmpty()) return;
+        long now = System.nanoTime();
+        if (now >= deadline) return;
+        long collectUntil = now + (deadline - now) / 3;
+        Map<ShipSurfaceState, Edits> batches = new LinkedHashMap<>();
+        List<BlockChange> retry = new ArrayList<>();
+        for (int i = 0; i < MAX_CHANGES_PER_TICK && System.nanoTime() < collectUntil; i++) {
+            BlockChange change = CHANGES.poll();
+            if (change == null) break;
             PROCESSED_CHANGES.incrementAndGet();
-            if (!processChange(change)) {
-                // Ship temporarily unresolved or priority queue full: keep the same unique
-                // key pending and retry next tick without manufacturing duplicate entries.
-                CHANGES.offer(change);
-                break;
+            Ship ship = VSGameUtilsKt.getShipManagingPos(change.level(), change.pos());
+            if (ship == null) {
+                ship = VSGameUtilsKt.getShipObjectWorld(change.level()).getLoadedShips().getById(change.shipId());
             }
-            QUEUED_CHANGE_KEYS.remove(change.key());
+            if (ship == null || !shipInLevel(change.level(), ship)
+                    || ship.getShipAABB() == null || !ship.getShipAABB().isValid()) {
+                if (STATES.containsKey(change.shipId())) retry.add(change);
+                else {
+                    QUEUED_CHANGE_KEYS.remove(change.key());
+                    recordBlockEvent("vsBlockChangeSkipped", change.level(), change.pos(), change.shipId(),
+                            change.previousState(), change.newState(), null);
+                }
+                continue;
+            }
+            recordShipEvent("vsBlockChangeProcessing", change.level(), ship, ship.getShipAABB());
+            ShipSurfaceState state = stateFor(change.level(), ship.getId(), ship.getShipAABB());
+            if (state.includeBlock(change.pos())) BOUNDS_EXPANSIONS.incrementAndGet();
+            Ship owner = ship;
+            batches.computeIfAbsent(state, ignored -> new Edits(owner, new ArrayList<>())).changes().add(change);
         }
+        batches.forEach((state, batch) -> {
+            Builder patch = new Builder(state.bounds());
+            // Missing shipyard chunks are unknown. Keep their deduplication keys until retry.
+            batch.changes().removeIf(change -> {
+                if (System.nanoTime() < deadline && appendBlock(change.level(), change.pos(), patch, state, true)) return false;
+                retry.add(change);
+                return true;
+            });
+            if (submitPatch(SimlibWorldIds.of(state.level()), state, patch, poseInput(state, batch.ship()))) {
+                for (BlockChange change : batch.changes()) QUEUED_CHANGE_KEYS.remove(change.key());
+            } else retry.addAll(batch.changes());
+        });
+        CHANGES.addAll(retry);
     }
 
-    private static boolean processChange(BlockChange change) {
-        Ship ship = VSGameUtilsKt.getShipManagingPos(change.level(), change.pos());
-        if (ship == null) {
-            ship = VSGameUtilsKt.getShipObjectWorld(change.level()).getLoadedShips().getById(change.shipId());
-        }
-        boolean tracked = STATES.containsKey(change.shipId());
-        if (ship == null || !VsShipSurfaceTracker.shipInLevel(change.level(), ship)
-                || ship.getShipAABB() == null || !ship.getShipAABB().isValid()) {
-            if (tracked) {
-                return false;
-            }
-            VsShipSurfaceTracker.recordBlockEvent(
-                    "vsBlockChangeSkipped", change.level(), change.pos(), change.shipId(),
-                    change.previousState(), change.newState(), null);
-            return true;
-        }
-        VsShipSurfaceTracker.recordShipEvent(
-                "vsBlockChangeProcessing", change.level(), ship, ship.getShipAABB());
-        ShipSurfaceState state = VsShipSurfaceTracker.stateFor(
-                change.level(), ship.getId(), ship.getShipAABB());
-        if (state.includeBlock(change.pos())) {
-            BOUNDS_EXPANSIONS.incrementAndGet();
-        }
-        SurfacePatch patch = new SurfacePatch(state.bounds());
-        VsShipSurfaceTracker.appendAffectedBlockPatch(
-                change.level(), change.pos(), patch, state, true);
-        for (Direction direction : Direction.values()) {
-            VsShipSurfaceTracker.appendAffectedBlockPatch(
-                    change.level(), change.pos().relative(direction), patch, state, true);
-        }
-        return VsShipSurfaceTracker.submitPatch(
-                SimlibWorldIds.of(change.level()), state, patch,
-                VsShipSurfaceTracker.poseInput(state, ship));
-    }
-
-    private static void processScans() {
+    private static void processScans(long deadline) {
         List<ShipSurfaceState> states = new ArrayList<ShipSurfaceState>(STATES.values());
         if (states.isEmpty()) {
             return;
         }
         int remainingBlocks = MAX_SCAN_BLOCKS_PER_TICK;
-        long deadline = System.nanoTime() + MAX_SCAN_NANOS_PER_TICK;
         int start = Math.floorMod(scanRoundRobinOffset, states.size());
         for (int visited = 0; visited < states.size(); visited++) {
             ShipSurfaceState state = states.get((start + visited) % states.size());
             Ship ship;
             if (remainingBlocks <= 0 || System.nanoTime() >= deadline) break;
             if (!state.scanning() || (ship = VSGameUtilsKt.getShipObjectWorld(state.level()).getLoadedShips().getById(state.shipId())) == null || !VsShipSurfaceTracker.shipInLevel(state.level(), ship) || ship.getShipAABB() == null || !ship.getShipAABB().isValid()) continue;
-            SurfacePatch patch = new SurfacePatch(state.bounds());
+            Builder patch = new Builder(state.bounds());
             List<BlockPos> scannedPositions = new ArrayList<BlockPos>();
             int shipsRemaining = states.size() - visited;
             int fairShare = Math.max(1, remainingBlocks / shipsRemaining);
             int used = state.scanStep(patch, fairShare, scannedPositions, deadline);
             remainingBlocks -= used;
-            if (patch.upserts().isEmpty()) continue;
+            if (patch.size() == 0) continue;
             if (!VsShipSurfaceTracker.submitPatch(SimlibWorldIds.of(state.level()), state, patch, VsShipSurfaceTracker.poseInput(state, ship))) {
-                // 队列满：扫描游标已经推进，必须把这些方块重新入队重做，否则面永久丢失。
+                // 队列满：扫描游标已经推进，必须把这些方块重新入队重做，否则会跳过这批方块。
                 for (BlockPos pos : scannedPositions) {
                     enqueueChange(state.level(), pos, null, null, state.shipId());
                 }
@@ -657,26 +657,23 @@ public final class VsShipSurfaceTracker {
         return ship != null && VSGameUtilsKt.getDimensionId((Level)level).equals(ship.getChunkClaimDimension());
     }
 
-    private static boolean submitPatch(String worldId, ShipSurfaceState state, SurfacePatch patch, PhysicalEntityPoseInput pose) {
-        if (patch.upserts().isEmpty() && patch.removes().isEmpty()) {
+    private static boolean submitPatch(String worldId, ShipSurfaceState state, Builder patch, PhysicalEntityPoseInput pose) {
+        if (patch.size() == 0) {
             return true;
         }
-        PhysicalEntitySurfacePatchInput patchInput = new PhysicalEntitySurfacePatchInput(state.entityId(), patch.bounds(), patch.upserts(), patch.removes(), 64);
-        // Ship construction/destruction is live gameplay state. It must bypass bulk terrain
-        // loading so a block edit is not delayed behind thousands of cache/bake jobs.
+        PhysicalEntityBlockPatchInput patchInput = patch.build(state.entityId(), 64);
+        var publishedFaces = state.knownFaces;
         boolean accepted = SimlibCore.lodServer().submitPriority(
-                engine -> engine.applyPhysicalEntitySurfacePatch(worldId, patchInput, pose));
+                engine -> publishedFaces.set(engine.applyPhysicalEntityBlockPatch(worldId, patchInput, pose)));
         if (accepted) {
             SUBMITTED_PATCHES.incrementAndGet();
-            SUBMITTED_UPSERTS.addAndGet(patch.upserts().size());
-            SUBMITTED_REMOVES.addAndGet(patch.removes().size());
-            state.applyPatch(patch);
-            VsShipSurfaceTracker.recordPatchEvent("surfacePatchSubmitted", state, patch, pose, true);
+            SUBMITTED_UPSERTS.addAndGet(patch.size() - patch.removes());
+            SUBMITTED_REMOVES.addAndGet(patch.removes());
+            VsShipSurfaceTracker.recordPatchEvent("blockPatchSubmitted", state, patchInput, pose, true);
         } else {
-            // 更新队列满（地形加载风暴与船表面补丁共享同一有界队列）：调用方必须重试本补丁，
-            // 否则扫描游标已推进却丢面——船导入不完整/“后面的船导不进来”的直接根因之一。
+            // The caller requeues coordinates and reads their latest values next tick.
             REJECTED_PATCHES.incrementAndGet();
-            VsShipSurfaceTracker.recordPatchEvent("surfacePatchRejected", state, patch, pose, false);
+            VsShipSurfaceTracker.recordPatchEvent("blockPatchRejected", state, patchInput, pose, false);
         }
         return accepted;
     }
@@ -730,33 +727,30 @@ public final class VsShipSurfaceTracker {
         VsShipSurfaceTracker.recordDebugEvent(builder.toString());
     }
 
-    private static void recordPatchEvent(String kind, ShipSurfaceState state, SurfacePatch patch, PhysicalEntityPoseInput pose, boolean accepted) {
+    private static void recordPatchEvent(String kind, ShipSurfaceState state, PhysicalEntityBlockPatchInput patch, PhysicalEntityPoseInput pose, boolean accepted) {
         if (!debugCaptureEnabled()) {
             return;
         }
-        int i;
-        StringBuilder builder = new StringBuilder(1024 + patch.upserts().size() * 64 + patch.removes().size() * 48);
+        StringBuilder builder = new StringBuilder(1024 + patch.edits().size() * 64);
         VsShipSurfaceTracker.appendEventPrefix(builder, kind);
         builder.append(",\"accepted\":").append(accepted).append(',');
         builder.append("\"shipId\":").append(state.shipId()).append(',');
         builder.append("\"entityId\":\"").append(VsShipSurfaceTracker.json(state.entityId())).append("\",");
         builder.append("\"bounds\":");
-        VsShipSurfaceTracker.appendBounds(builder, patch.bounds());
+        VsShipSurfaceTracker.appendBounds(builder, patch.localBounds());
         builder.append(",\"pose\":");
         VsShipSurfaceTracker.appendPose(builder, pose);
-        builder.append(",\"upserts\":[");
-        for (i = 0; i < patch.upserts().size(); ++i) {
-            if (i > 0) {
-                builder.append(',');
-            }
-            VsShipSurfaceTracker.appendRawFace(builder, patch.upserts().get(i));
-        }
-        builder.append("],\"removes\":[");
-        for (i = 0; i < patch.removes().size(); ++i) {
-            if (i > 0) {
-                builder.append(',');
-            }
-            VsShipSurfaceTracker.appendFaceKey(builder, patch.removes().get(i));
+        builder.append(",\"blocks\":[");
+        for (int i = 0; i < patch.edits().size(); i++) {
+            var edit = patch.edits().get(i);
+            if (i > 0) builder.append(',');
+            builder.append("{\"x\":").append(edit.x()).append(",\"y\":").append(edit.y())
+                    .append(",\"z\":").append(edit.z());
+            if (edit.block() == null) builder.append(",\"air\":true");
+            else builder.append(",\"solid\":").append(edit.block().solid())
+                    .append(",\"temperatureKelvin\":").append(edit.block().temperatureKelvin())
+                    .append(",\"materialId\":\"").append(json(edit.block().materialId())).append('"');
+            builder.append('}');
         }
         builder.append("]}");
         VsShipSurfaceTracker.recordDebugEvent(builder.toString());
@@ -838,9 +832,9 @@ public final class VsShipSurfaceTracker {
         builder.append(",\"bounds\":");
         VsShipSurfaceTracker.appendBounds(builder, state.bounds());
         builder.append(",\"scan\":{");
-        builder.append("\"x\":").append(state.scanX).append(',');
-        builder.append("\"y\":").append(state.scanY).append(',');
-        builder.append("\"z\":").append(state.scanZ).append(',');
+        builder.append("\"x\":").append(state.scan.x()).append(',');
+        builder.append("\"y\":").append(state.scan.y()).append(',');
+        builder.append("\"z\":").append(state.scan.z()).append(',');
         builder.append("\"scanning\":").append(state.scanning()).append("},");
         builder.append("\"trackedFaces\":").append(state.trackedFaces()).append(',');
         builder.append("\"averageFaceTemperatureKelvin\":").append(VsShipSurfaceTracker.jsonNumber(state.averageFaceTemperatureKelvin())).append(',');
@@ -903,7 +897,7 @@ public final class VsShipSurfaceTracker {
         }
         builder.append(",\"knownFaces\":[");
         int faceIndex = 0;
-        for (ExposedGridFace face : state.knownFaces.values()) {
+        for (ExposedGridFace face : state.knownFaces.get()) {
             if (faceIndex++ > 0) {
                 builder.append(',');
             }
@@ -971,15 +965,6 @@ public final class VsShipSurfaceTracker {
         builder.append('}');
     }
 
-    private static void appendFaceKey(StringBuilder builder, ExposedGridFaceKey key) {
-        builder.append('{');
-        builder.append("\"x\":").append(key.blockX()).append(',');
-        builder.append("\"y\":").append(key.blockY()).append(',');
-        builder.append("\"z\":").append(key.blockZ()).append(',');
-        builder.append("\"face\":\"").append(key.face().name()).append("\"");
-        builder.append('}');
-    }
-
     private static void appendVec(StringBuilder builder, Vec3d vector) {
         builder.append('[').append(VsShipSurfaceTracker.jsonNumber(vector.x())).append(',').append(VsShipSurfaceTracker.jsonNumber(vector.y())).append(',').append(VsShipSurfaceTracker.jsonNumber(vector.z())).append(']');
     }
@@ -1020,59 +1005,52 @@ public final class VsShipSurfaceTracker {
                 new Vec3d(shipOmega.x(), shipOmega.y(), shipOmega.z()), sampledNanos);
     }
 
-    private static void appendAffectedBlockPatch(
-            ServerLevel level,
-            BlockPos pos,
-            SurfacePatch patch,
-            ShipSurfaceState owner,
-            boolean includeRemovals
-    ) {
-        if (includeRemovals) {
-            for (Direction direction : Direction.values()) {
-                patch.remove(new ExposedGridFaceKey(
-                        pos.getX(), pos.getY(), pos.getZ(),
-                        VsShipSurfaceTracker.sensorFace(direction)));
-            }
-        }
-        BlockState state = blockStateNow(level, pos);
-        if (owner != null) {
-            owner.refreshTaggedRwrCell(pos, VsShipSurfaceTracker.isRwrReceiverBlock(state));
-        }
-        SCANNED_BLOCKS.incrementAndGet();
-        if (!state.isAir()) {
-            SCANNED_NON_AIR_BLOCKS.incrementAndGet();
-        }
-        if (!VsShipSurfaceTracker.isSurfaceSolid(state)) {
-            return;
-        }
-        SCANNED_SURFACE_BLOCKS.incrementAndGet();
-        for (Direction direction : Direction.values()) {
-            BlockPos neighbor = pos.relative(direction);
-            if (VsShipSurfaceTracker.isSurfaceSolid(blockStateNow(level, neighbor))) continue;
-            patch.upsert(new ExposedGridFace(
-                    pos.getX(), pos.getY(), pos.getZ(), VsShipSurfaceTracker.sensorFace(direction),
-                    InfraredThermalModel.blockLightToKelvin(state.getLightEmission()),
-                    0.0f, true, VsShipSurfaceTracker.sensorMaterialId(state)
-            ));
-        }
+    private static boolean appendBlock(ServerLevel level, BlockPos pos, Builder patch,
+                                       ShipSurfaceState owner, boolean includeAir) {
+        return appendBlock(chunkNow(level, pos.getX() >> 4, pos.getZ() >> 4), pos, patch, owner, includeAir);
     }
 
-    /**
-     * Reads a shipyard block through a per-tick chunk cache. VS loadedShips can own chunks
-     * that ServerChunkCache#getChunkNow does not expose; in that case one fallback getChunk
-     * is allowed only when VS confirms a loaded ship owns the chunk. Subsequent block and
-     * neighbour reads are direct LevelChunk accesses.
-     */
-    private static BlockState blockStateNow(ServerLevel level, BlockPos pos) {
-        int chunkX = Math.floorDiv(pos.getX(), 16);
-        int chunkZ = Math.floorDiv(pos.getZ(), 16);
+    private static boolean appendBlock(LevelChunk chunk, BlockPos pos, Builder patch,
+                                       ShipSurfaceState owner, boolean includeAir) {
+        if (chunk == null) return false;
+        BlockState state = chunk.getBlockState(pos);
+        owner.refreshTaggedRwrCell(pos, isRwrReceiverBlock(state));
+        SCANNED_BLOCKS.incrementAndGet();
+        if (state.isAir()) {
+            if (includeAir) patch.set(pos.getX(), pos.getY(), pos.getZ(), null);
+            return true;
+        }
+        SCANNED_NON_AIR_BLOCKS.incrementAndGet();
+        boolean solid = isSurfaceSolid(state);
+        if (solid) SCANNED_SURFACE_BLOCKS.incrementAndGet();
+        patch.set(pos.getX(), pos.getY(), pos.getZ(), new PhysicalEntityBlockPatchInput.Block(
+                solid, InfraredThermalModel.blockLightToKelvin(state.getLightEmission()), sensorMaterialId(state)));
+        return true;
+    }
+
+    // Some VS chunks are delivered by events before the vanilla cache exposes them.
+    private static final Map<ChunkReadKey, java.lang.ref.WeakReference<LevelChunk>> LOADED_YARD =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    static void chunkLoaded(ServerLevel level, LevelChunk chunk) {
+        LOADED_YARD.put(new ChunkReadKey(level, chunk.getPos().x, chunk.getPos().z),
+                new java.lang.ref.WeakReference<>(chunk));
+    }
+
+    static void chunkUnloaded(ServerLevel level, LevelChunk chunk) {
+        var key = new ChunkReadKey(level, chunk.getPos().x, chunk.getPos().z);
+        LOADED_YARD.computeIfPresent(key, (k, ref) -> ref.get() == chunk ? null : ref);
+        SHIPYARD_CHUNKS.remove(key, chunk);
+    }
+
+    private static LevelChunk chunkNow(ServerLevel level, int chunkX, int chunkZ) {
         ChunkReadKey key = new ChunkReadKey(level, chunkX, chunkZ);
         LevelChunk chunk = SHIPYARD_CHUNKS.get(key);
         if (chunk == null && !MISSING_SHIPYARD_CHUNKS.contains(key)) {
             chunk = level.getChunkSource().getChunkNow(chunkX, chunkZ);
-            if (chunk == null
-                    && VSGameUtilsKt.getShipObjectManagingPos(level, chunkX, chunkZ) != null) {
-                chunk = level.getChunk(chunkX, chunkZ);
+            if (chunk == null) {
+                var reference = LOADED_YARD.get(key);
+                if (reference != null) chunk = reference.get();
             }
             if (chunk == null) {
                 MISSING_SHIPYARD_CHUNKS.add(key);
@@ -1080,7 +1058,7 @@ public final class VsShipSurfaceTracker {
                 SHIPYARD_CHUNKS.put(key, chunk);
             }
         }
-        return chunk == null ? Blocks.AIR.defaultBlockState() : chunk.getBlockState(pos);
+        return chunk;
     }
 
     private static boolean isSurfaceSolid(BlockState state) {
@@ -1108,18 +1086,6 @@ public final class VsShipSurfaceTracker {
         return SensorMaterialProfile.COMPOSITE_ID;
     }
 
-    private static SensorFace sensorFace(Direction direction) {
-        return switch (direction) {
-            default -> throw new IncompatibleClassChangeError();
-            case NORTH -> SensorFace.NORTH;
-            case SOUTH -> SensorFace.SOUTH;
-            case EAST -> SensorFace.EAST;
-            case WEST -> SensorFace.WEST;
-            case UP -> SensorFace.UP;
-            case DOWN -> SensorFace.DOWN;
-        };
-    }
-
     private record BlockChange(ServerLevel level, BlockPos pos, BlockState previousState, BlockState newState, long shipId) {
         private BlockChangeKey key() {
             return new BlockChangeKey(SimlibWorldIds.of(level), shipId, pos);
@@ -1144,14 +1110,11 @@ public final class VsShipSurfaceTracker {
         private final String entityId;
         private AABBic aabb;
         private BodyBounds bounds;
-        private int scanX;
-        private int scanY;
-        private int scanZ;
-        private boolean scanning = true;
-        private final Map<ExposedGridFaceKey, ExposedGridFace> knownFaces = new LinkedHashMap<ExposedGridFaceKey, ExposedGridFace>();
+        private final ChunkScanCursor scan;
+        private final AtomicReference<List<ExposedGridFace>> knownFaces = new AtomicReference<>(List.of());
         private SurfacePatchAudit.Result lastSurfaceAudit;
         private SurfacePatchAudit.PatchResult lastPatchAudit;
-        private boolean surfaceAuditDirty = true;
+        private List<ExposedGridFace> auditedFaces;
         private RadarTargetAttributes lastAttributes;
         private final Set<BlockPos> manualRwrCells = new LinkedHashSet<BlockPos>();
         private final Set<BlockPos> taggedRwrCells = new LinkedHashSet<BlockPos>();
@@ -1164,7 +1127,8 @@ public final class VsShipSurfaceTracker {
             this.shipId = shipId;
             this.entityId = VsShipSurfaceTracker.ENTITY_PREFIX + shipId;
             this.setBounds(aabb);
-            this.resetScan();
+            scan = new ChunkScanCursor(aabb.minX(), aabb.minY(), aabb.minZ(),
+                    aabb.maxX(), aabb.maxY(), aabb.maxZ());
         }
 
         private ServerLevel level() {
@@ -1264,7 +1228,7 @@ public final class VsShipSurfaceTracker {
         }
 
         private boolean scanning() {
-            return this.scanning;
+            return scan.hasNext();
         }
 
         /** Ship was seen in the last discovery pass: reset the removal grace counter. */
@@ -1298,73 +1262,57 @@ public final class VsShipSurfaceTracker {
             this.bounds = new BodyBounds(new Vec3d(aabb.minX(), aabb.minY(), aabb.minZ()), new Vec3d(aabb.maxX(), aabb.maxY(), aabb.maxZ()));
         }
 
-        private void resetScan() {
-            this.scanX = this.aabb.minX();
-            this.scanY = this.aabb.minY();
-            this.scanZ = this.aabb.minZ();
-            this.scanning = true;
-        }
-
-        private int scanStep(
-                SurfacePatch patch,
-                int maxBlocks,
-                List<BlockPos> scannedPositions,
-                long deadlineNanos
-        ) {
-            int used;
-            for (used = 0;
-                 this.scanning && used < maxBlocks
-                         && patch.upserts().size() < MAX_SCAN_FACES_PER_PATCH;
-                 ++used) {
-                if ((used & 63) == 0 && System.nanoTime() >= deadlineNanos) {
-                    break;
+        private int scanStep(Builder patch, int maxBlocks, List<BlockPos> scannedPositions, long deadline) {
+            int used = 0;
+            LevelChunk chunk = null;
+            int lastX = 0, lastZ = 0;
+            while (scan.hasNext() && used < maxBlocks && patch.size() < MAX_SCAN_EDITS_PER_PATCH) {
+                if ((used & 31) == 0 && System.nanoTime() >= deadline) break;
+                int cx = scan.x() >> 4, cz = scan.z() >> 4;
+                if (chunk == null || cx != lastX || cz != lastZ) {
+                    lastX = cx;
+                    lastZ = cz;
+                    chunk = chunkNow(level, cx, cz);
                 }
-                BlockPos pos = new BlockPos(this.scanX, this.scanY, this.scanZ);
+                BlockPos pos = new BlockPos(scan.x(), scan.y(), scan.z());
+                used++;
+                if (!appendBlock(chunk, pos, patch, this, false)) {
+                    if (!scan.deferChunk()) break;
+                    continue;
+                }
                 scannedPositions.add(pos);
-                // Initial import has no prior core faces to remove. Avoid manufacturing six
-                // removal keys per scanned voxel; only exposed upserts are required.
-                VsShipSurfaceTracker.appendAffectedBlockPatch(
-                        this.level, pos, patch, this, false);
-                this.advanceScan();
+                scan.advance();
             }
             return used;
         }
 
-        private void applyPatch(SurfacePatch patch) {
-            for (ExposedGridFaceKey key : patch.removes()) {
-                this.knownFaces.remove(key);
-            }
-            for (ExposedGridFace face : patch.upserts()) {
-                this.knownFaces.put(ExposedGridFaceKey.of(face), face);
-            }
-            this.surfaceAuditDirty = true;
-        }
-
         private SurfacePatchAudit.Result surfaceAudit() {
-            if (this.scanning) {
+            if (scanning()) {
                 return null;
             }
-            if (!this.surfaceAuditDirty && this.lastSurfaceAudit != null) {
+            var faces = knownFaces.get();
+            if (auditedFaces == faces && this.lastSurfaceAudit != null) {
                 return this.lastSurfaceAudit;
             }
             this.lastSurfaceAudit = SurfacePatchAudit.compare(
                     this.bounds,
-                    (x, y, z) -> VsShipSurfaceTracker.isSurfaceSolid(
-                            this.level.getBlockState(new BlockPos(x, y, z))
-                    ),
-                    this.knownFaces.values()
+                    (x, y, z) -> {
+                        LevelChunk chunk = chunkNow(this.level, x >> 4, z >> 4);
+                        return chunk != null && isSurfaceSolid(chunk.getBlockState(new BlockPos(x, y, z)));
+                    },
+                    faces
             );
             this.lastPatchAudit = SurfacePatchAudit.comparePatches(
                     this.bounds,
-                    this.knownFaces.values(),
-                    SurfaceFacePatchBuilder.build(this.bounds, List.copyOf(this.knownFaces.values()))
+                    faces,
+                    SurfaceFacePatchBuilder.build(this.bounds, faces)
             );
-            this.surfaceAuditDirty = false;
+            auditedFaces = faces;
             return this.lastSurfaceAudit;
         }
 
         private SurfacePatchAudit.PatchResult patchAudit() {
-            if (this.scanning) {
+            if (scanning()) {
                 return null;
             }
             this.surfaceAudit();
@@ -1372,88 +1320,21 @@ public final class VsShipSurfaceTracker {
         }
 
         private int trackedFaces() {
-            return this.knownFaces.size();
+            return this.knownFaces.get().size();
         }
 
         private double totalFaceTemperatureKelvin() {
             double temperatureTotal = 0.0;
-            for (ExposedGridFace face : this.knownFaces.values()) {
+            for (ExposedGridFace face : this.knownFaces.get()) {
                 temperatureTotal += Math.max(0.0, face.temperatureKelvin());
             }
             return temperatureTotal;
         }
 
         private double averageFaceTemperatureKelvin() {
-            return this.knownFaces.isEmpty()
-                    ? 0.0 : this.totalFaceTemperatureKelvin() / this.knownFaces.size();
+            var faces = knownFaces.get();
+            return faces.stream().mapToDouble(ExposedGridFace::temperatureKelvin).average().orElse(0.0);
         }
 
-        private void recomputeBounds() {
-            if (this.knownFaces.isEmpty()) {
-                return;
-            }
-            int newMinX = Integer.MAX_VALUE, newMinY = Integer.MAX_VALUE, newMinZ = Integer.MAX_VALUE;
-            int newMaxX = Integer.MIN_VALUE, newMaxY = Integer.MIN_VALUE, newMaxZ = Integer.MIN_VALUE;
-            for (ExposedGridFace face : this.knownFaces.values()) {
-                int bx = face.blockX(), by = face.blockY(), bz = face.blockZ();
-                if (bx < newMinX) newMinX = bx;
-                if (by < newMinY) newMinY = by;
-                if (bz < newMinZ) newMinZ = bz;
-                if (bx + 1 > newMaxX) newMaxX = bx + 1;
-                if (by + 1 > newMaxY) newMaxY = by + 1;
-                if (bz + 1 > newMaxZ) newMaxZ = bz + 1;
-            }
-            if (newMinX < newMaxX && newMinY < newMaxY && newMinZ < newMaxZ) {
-                setBounds(new AABBi(newMinX, newMinY, newMinZ, newMaxX, newMaxY, newMaxZ));
-            }
-        }
-
-        private void advanceScan() {
-            ++this.scanX;
-            if (this.scanX < this.aabb.maxX()) {
-                return;
-            }
-            this.scanX = this.aabb.minX();
-            ++this.scanZ;
-            if (this.scanZ < this.aabb.maxZ()) {
-                return;
-            }
-            this.scanZ = this.aabb.minZ();
-            ++this.scanY;
-            if (this.scanY < this.aabb.maxY()) {
-                return;
-            }
-            this.scanning = false;
-        }
-    }
-
-    private static final class SurfacePatch {
-        private final BodyBounds bounds;
-        private final List<ExposedGridFace> upserts = new ArrayList<ExposedGridFace>();
-        private final List<ExposedGridFaceKey> removes = new ArrayList<ExposedGridFaceKey>();
-
-        private SurfacePatch(BodyBounds bounds) {
-            this.bounds = bounds;
-        }
-
-        private BodyBounds bounds() {
-            return this.bounds;
-        }
-
-        private List<ExposedGridFace> upserts() {
-            return this.upserts;
-        }
-
-        private List<ExposedGridFaceKey> removes() {
-            return this.removes;
-        }
-
-        private void upsert(ExposedGridFace face) {
-            this.upserts.add(face);
-        }
-
-        private void remove(ExposedGridFaceKey key) {
-            this.removes.add(key);
-        }
     }
 }

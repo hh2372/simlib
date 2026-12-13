@@ -5,7 +5,7 @@ import java.util.Objects;
 /**
  * Compact indexed terrain mesh for one independently streamable render tile.
  *
- * <p>Positions are stored in 2 metre subcell units. X/Z are relative to the
+ * <p>Positions are stored in units of positionScale metres. X/Z are relative to the
  * tile origin while Y is relative to world Y=0. Colors are RGBA bytes. Four
  * vertices and six indices are emitted for every greedy-merged quad.</p>
  */
@@ -20,8 +20,16 @@ public record TerrainTileMesh(
         byte[] colors,
         int[] indices,
         float minY,
-        float maxY
+        float maxY,
+        float positionScale
 ) {
+    public TerrainTileMesh(int tileX, int tileZ, int tileChunks, int lodStep, long terrainVersion,
+                           long contentVersion, short[] positions, byte[] colors, int[] indices,
+                           float minY, float maxY) {
+        this(tileX,tileZ,tileChunks,lodStep,terrainVersion,contentVersion,positions,colors,indices,
+                minY,maxY,POSITION_SCALE);
+    }
+
     public static final float POSITION_SCALE = 2.0f;
 
     public TerrainTileMesh {

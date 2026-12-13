@@ -122,6 +122,36 @@ public final class LodParallelism {
             int costThreshold,
             BiFunction<Integer, T, R> mapper
     ) {
+        return mapOrderedCostAware(items, minItems, maxParallelTasks, costEstimator,
+                costThreshold, mapper, false);
+    }
+
+    /**
+     * Cost-aware batch mapping with one contiguous, equally sized group per pool worker.
+     * Groups differ by at most one item and execute their items sequentially. Nested
+     * mappings stay sequential on that worker; a single-item batch keeps the caller path.
+     * Unlike the general mapper, this does not create extra stealable groups per worker.
+     */
+    public static <T, R> List<R> mapOrderedCostAwareByWorker(
+            List<T> items,
+            int minItems,
+            java.util.function.ToIntFunction<T> costEstimator,
+            int costThreshold,
+            BiFunction<Integer, T, R> mapper
+    ) {
+        return mapOrderedCostAware(items, minItems, Integer.MAX_VALUE, costEstimator,
+                costThreshold, mapper, true);
+    }
+
+    private static <T, R> List<R> mapOrderedCostAware(
+            List<T> items,
+            int minItems,
+            int maxParallelTasks,
+            java.util.function.ToIntFunction<T> costEstimator,
+            int costThreshold,
+            BiFunction<Integer, T, R> mapper,
+            boolean oneGroupPerWorker
+    ) {
         Objects.requireNonNull(items, "items");
         Objects.requireNonNull(mapper, "mapper");
         int size = items.size();
@@ -140,7 +170,7 @@ public final class LodParallelism {
                         || totalCost >= costThreshold * 8L
                         || (size >= parallelWorkers && totalCost >= costThreshold));
         if (parallel) {
-            runRanges(size, maxParallelTasks, (start, end) -> {
+            runRanges(size, maxParallelTasks, oneGroupPerWorker, (start, end) -> {
                 for (int i = start; i < end; i++) {
                     results[i] = mapper.apply(i, items.get(i));
                 }
@@ -214,18 +244,20 @@ public final class LodParallelism {
         return total;
     }
 
-    private static void runRanges(int size, int maxParallelTasks, RangeTask task) {
+    private static void runRanges(int size, int maxParallelTasks, boolean oneGroupPerWorker, RangeTask task) {
         ForkJoinPool currentPool = pool;
         if (currentPool == null) {
             task.run(0, size);
             return;
         }
-        int chunks = plannedTaskCount(size, workerCount, maxParallelTasks);
+        int chunks = oneGroupPerWorker ? Math.min(size, currentPool.getParallelism())
+                : plannedTaskCount(size, workerCount, maxParallelTasks);
         int chunkSize = (size + chunks - 1) / chunks;
         List<ForkJoinTask<?>> tasks = new ArrayList<>(chunks);
         for (int chunk = 0; chunk < chunks; chunk++) {
-            int start = chunk * chunkSize;
-            int end = Math.min(size, start + chunkSize);
+            int start = oneGroupPerWorker ? (int) ((long) chunk * size / chunks) : chunk * chunkSize;
+            int end = oneGroupPerWorker ? (int) ((long) (chunk + 1) * size / chunks)
+                    : Math.min(size, start + chunkSize);
             if (start >= end) {
                 break;
             }

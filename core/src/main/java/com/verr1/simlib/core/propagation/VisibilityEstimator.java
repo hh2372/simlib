@@ -75,7 +75,7 @@ public final class VisibilityEstimator {
         return new Evaluation(
                 contacts,
                 refined,
-                representativeBudget.used() + patchBudget.used()
+                representativeBudget.used() + patchBudget.used(), representativeBudget.complete && patchBudget.complete
         );
     }
 
@@ -93,7 +93,7 @@ public final class VisibilityEstimator {
                 rays.add(new VisibilityRay(candidate, target.center()));
             }
         }
-        boolean[] visible = batchVisible(query, terrainIndex, dynamicIndex, rays);
+        boolean[] visible = batchVisible(query, terrainIndex, dynamicIndex, rays,rayBudget);
         List<ContactDraft> drafts = new ArrayList<>(candidates.size());
         int rayIndex = 0;
         for (CandidateProvider.Candidate candidate : candidates) {
@@ -141,7 +141,7 @@ public final class VisibilityEstimator {
                     query,
                     terrainIndex,
                     dynamicIndex,
-                    List.of(new VisibilityRay(candidate, target.center()))
+                    List.of(new VisibilityRay(candidate, target.center())),rayBudget
             )[0];
             double visibility = visible ? 1.0 : 0.0;
             double received = target.thermalSignal() * candidate.angleWeight() * visibility
@@ -181,7 +181,7 @@ public final class VisibilityEstimator {
         for (WeightedSurfaceSample selectedSample : budgetedSamples) {
             rays.add(new VisibilityRay(candidate, selectedSample.sample().position()));
         }
-        boolean[] visible = batchVisible(query, terrainIndex, dynamicIndex, rays);
+        boolean[] visible = batchVisible(query, terrainIndex, dynamicIndex, rays,rayBudget);
         for (int i = 0; i < budgetedSamples.size(); i++) {
             WeightedSurfaceSample selectedSample = budgetedSamples.get(i);
             SurfaceSample sample = selectedSample.sample();
@@ -434,7 +434,7 @@ public final class VisibilityEstimator {
             SeekerQuery query,
             HybridTerrainIndex terrainIndex,
             DynamicOcclusionIndex dynamicIndex,
-            List<VisibilityRay> rays
+            List<VisibilityRay> rays, RayBudget budget
     ) {
         boolean[] visible = new boolean[rays.size()];
         if (rays.isEmpty()) {
@@ -453,6 +453,7 @@ public final class VisibilityEstimator {
         List<OcclusionSegment> dynamicSegments = new ArrayList<>();
         List<Integer> dynamicIndexes = new ArrayList<>();
         for (int i = 0; i < terrainHits.size(); i++) {
+            budget.complete &= terrainHits.get(i).terrainComplete();
             if (terrainHits.get(i).blocked()) {
                 visible[i] = false;
                 continue;
@@ -503,7 +504,10 @@ public final class VisibilityEstimator {
         return scale(vector, 1.0 / length);
     }
 
-    public record Evaluation(List<SeekerContact> contacts, int refinedCount, int occlusionRaysUsed) {
+    public record Evaluation(List<SeekerContact> contacts, int refinedCount, int occlusionRaysUsed, boolean terrainComplete) {
+        public Evaluation(List<SeekerContact> contacts,int refinedCount,int rays) {
+            this(contacts,refinedCount,rays,true);
+        }
     }
 
     public record SurfaceSample(
@@ -557,6 +561,7 @@ public final class VisibilityEstimator {
     private static final class RayBudget {
         private final int limit;
         private int used;
+        private boolean complete = true;
 
         RayBudget(int limit) {
             this.limit = Math.max(0, limit);

@@ -18,6 +18,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -60,6 +61,8 @@ public final class LodTerrainFileStore implements AutoCloseable {
     public static LodTerrainFileStore createDefault() {
         return new LodTerrainFileStore(Path.of("simlib-lod", "terrain"));
     }
+
+    final TerrainPageCache pages = new TerrainPageCache(saveExecutor);
 
     public Path root() {
         return root;
@@ -210,6 +213,36 @@ public final class LodTerrainFileStore implements AutoCloseable {
         } catch (IOException ignored) {
             return List.of();
         }
+    }
+
+    /** Bounded legacy viewer lookup, including standalone files not covered by SLOR headers. */
+    Map<Long, LodTerrainSnapshot.ChunkInfo> windowInfos(String worldId, int minX, int minZ, int maxX, int maxZ) {
+        Map<Long, LodTerrainSnapshot.ChunkInfo> result = new HashMap<>();
+        if (!Files.isDirectory(root.resolve(sanitize(worldId)))) return result;
+        for (int rx = regionCoord(minX); rx <= regionCoord(maxX); rx++) {
+            for (int rz = regionCoord(minZ); rz <= regionCoord(maxZ); rz++) {
+                Path file = regionPath(worldId, rx, rz);
+                if (!Files.isRegularFile(file)) continue;
+                try {
+                    for (RegionEntry entry : readRegionEntriesHeader(file).values()) {
+                        int x = entry.chunkX(), z = entry.chunkZ();
+                        if (x < minX || x > maxX || z < minZ || z > maxZ) continue;
+                        result.put(TerrainSpatialIndex.key(x,z),
+                                new LodTerrainSnapshot.ChunkInfo(x,z,entry.chunkVersion(),0,0));
+                    }
+                } catch (IOException | RuntimeException ignored) {
+                    // Same best-effort fallback as listChunkInfos for incomplete legacy files.
+                }
+            }
+        }
+        for (int x = minX; x <= maxX; x++) for (int z = minZ; z <= maxZ; z++) {
+            long key = TerrainSpatialIndex.key(x,z);
+            if (!result.containsKey(key) && (Files.isRegularFile(binaryPath(worldId,x,z))
+                    || Files.isRegularFile(textPath(worldId,x,z)))) {
+                result.put(key, new LodTerrainSnapshot.ChunkInfo(x,z,0,0,0));
+            }
+        }
+        return result;
     }
 
     public List<LodTerrainSnapshot.ChunkInfo> listChunkInfos(String worldId) {
@@ -618,16 +651,10 @@ public final class LodTerrainFileStore implements AutoCloseable {
                     }
                 }
                 hits.sort(Comparator.comparingLong(RegionEntry::offset));
-                try (InputStream inputStream = Files.newInputStream(file)) {
+                try (var channel = java.nio.channels.FileChannel.open(file);
+                        InputStream inputStream = java.nio.channels.Channels.newInputStream(channel)) {
                     for (RegionEntry entry : hits) {
-                        long skipped = 0;
-                        while (skipped < entry.offset()) {
-                            long skippedNow = inputStream.skip(entry.offset() - skipped);
-                            if (skippedNow <= 0) {
-                                break;
-                            }
-                            skipped += skippedNow;
-                        }
+                        channel.position(entry.offset());
                         byte[] chunkBytes = inputStream.readNBytes(entry.length());
                         if (chunkBytes.length < entry.length()) {
                             continue;

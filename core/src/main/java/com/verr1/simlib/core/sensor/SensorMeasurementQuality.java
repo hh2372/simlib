@@ -6,8 +6,13 @@ public record SensorMeasurementQuality(
         double sampledCoverage,
         double confidence,
         int raysUsed,
-        int rayLimit
+        int rayLimit,
+        boolean terrainComplete
 ) {
+    public SensorMeasurementQuality(boolean budgetExhausted, double sampledCoverage, double confidence, int raysUsed, int rayLimit) {
+        this(budgetExhausted, sampledCoverage, confidence, raysUsed, rayLimit, true);
+    }
+
     public SensorMeasurementQuality {
         sampledCoverage = clamp01(sampledCoverage);
         confidence = clamp01(confidence);

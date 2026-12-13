@@ -1,9 +1,11 @@
 package com.verr1.simlib.neoforge;
 
 import com.verr1.simlib.core.SimlibCore;
+import com.verr1.simlib.core.world.ChunkScanCursor;
 import com.verr1.simlib.core.body.BodyBounds;
 import com.verr1.simlib.core.body.PhysicalEntityPoseInput;
-import com.verr1.simlib.core.body.PhysicalEntitySurfacePatchInput;
+import com.verr1.simlib.core.body.PhysicalEntityBlockPatchInput;
+import com.verr1.simlib.core.body.PhysicalEntityBlockPatchInput.Builder;
 import com.verr1.simlib.core.infrared.InfraredThermalModel;
 import com.verr1.simlib.core.math.Matrix3d;
 import com.verr1.simlib.core.math.Vec3d;
@@ -13,9 +15,7 @@ import com.verr1.simlib.core.radar.RadarTargetAttributeClassifier;
 import com.verr1.simlib.core.radar.RadarTargetAttributes;
 import com.verr1.simlib.core.radar.TargetFaction;
 import com.verr1.simlib.core.sensor.SensorMaterialProfile;
-import com.verr1.simlib.core.signal.SensorFace;
 import com.verr1.simlib.core.surface.ExposedGridFace;
-import com.verr1.simlib.core.surface.ExposedGridFaceKey;
 import dev.ryanhcode.sable.Sable;
 import dev.ryanhcode.sable.companion.math.BoundingBox3i;
 import dev.ryanhcode.sable.companion.math.BoundingBox3ic;
@@ -24,12 +24,12 @@ import dev.ryanhcode.sable.api.sublevel.SubLevelContainer;
 import dev.ryanhcode.sable.sublevel.ServerSubLevel;
 import dev.ryanhcode.sable.sublevel.SubLevel;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.Entity;
@@ -50,10 +50,11 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Sable (NeoForge VS successor) ship import, mirroring the Forge 1.20.1 VsShipSurfaceTracker
- * chain: discover sub-levels, batch-scan their exposed block faces, submit surface patches and
+ * chain: discover sub-levels, batch-scan local blocks, submit block edits and
  * poses to the LOD world, sync IFF attributes and RWR receiver markers. A Sable sub-level keeps
  * its blocks in a distant "plotyard" region of the same ServerLevel, so every coordinate handed
  * to core is a plotyard block coordinate and the pose maps that space into world space.
@@ -72,9 +73,9 @@ public final class SableShipSurfaceTracker {
     private static final int TEXTURE_RESOLUTION = 64;
     private static final int MAX_CHANGES_PER_TICK = 256;
     private static final int MAX_SCAN_BLOCKS_PER_TICK = 768;
-    private static final int MAX_SCAN_FACES_PER_PATCH = 2048;
+    private static final int MAX_SCAN_EDITS_PER_PATCH = 2048;
     /*
-     * 船只移除宽限（2026-08-21，与 Forge VS tracker 同构）：discover 扫描的瞬时缺席
+     * 船只移除宽限：discover 扫描的瞬时缺席
      * （容器重载、子层状态切换）不再立即把船从 LOD 世界删除，只有连续多次缺席才判真移除。
      */
     private static final int SHIP_REMOVAL_GRACE_DISCOVERIES = 5;
@@ -129,19 +130,26 @@ public final class SableShipSurfaceTracker {
     }
 
     public static void tick(MinecraftServer server) {
+        tick(server, 500_000L);
+    }
+
+    static long tick(MinecraftServer server, long budgetNanos) {
         if (++discoverTicks >= 20) {
             discoverTicks = 0;
             discoverShips(server);
             syncTargetAttributes(server);
         }
-        processChanges();
-        processScans();
+        long start = System.nanoTime();
+        processChanges(start + budgetNanos / 2);
+        if (System.nanoTime() - start < budgetNanos) processScans(start + budgetNanos);
+        long elapsed = System.nanoTime() - start;
         syncPoses();
         syncRwrReceivers(server);
         if (++rwrTicks >= RWR_ALERT_TICK_INTERVAL) {
             rwrTicks = 0;
             evaluateRwrAlerts();
         }
+        return elapsed;
     }
 
     /** Drops all tracker state and queued changes; called when the server stops. */
@@ -448,10 +456,18 @@ public final class SableShipSurfaceTracker {
         return faceCount == 0 ? 0.0 : temperatureTotal / faceCount;
     }
 
-    private static void processChanges() {
+    private record Edits(SubLevel ship, Map<BlockPos, BlockChange> changes) {}
+
+    private static void processChanges(long deadline) {
+        if (CHANGES.isEmpty()) return;
+        long now = System.nanoTime();
+        if (now >= deadline) return;
+        long collectUntil = now + (deadline - now) / 3;
+        Map<ShipSurfaceState, Edits> batches = new LinkedHashMap<>();
+        List<BlockChange> retry = new ArrayList<>();
         int processed = 0;
         BlockChange change;
-        while (processed < MAX_CHANGES_PER_TICK && (change = CHANGES.poll()) != null) {
+        while (processed < MAX_CHANGES_PER_TICK && System.nanoTime() < collectUntil && (change = CHANGES.poll()) != null) {
             processed++;
             PROCESSED_CHANGES.incrementAndGet();
             SubLevel subLevel = Sable.HELPER.getContaining(change.level(), change.pos());
@@ -460,8 +476,8 @@ public final class SableShipSurfaceTracker {
             }
             if (subLevel == null && STATES.containsKey(change.shipId())) {
                 // 宽限期内暂时不可解析：变更不丢，回队下 tick 重试。
-                CHANGES.offer(change);
-                break;
+                retry.add(change);
+                continue;
             }
             if (subLevel == null || !shipInLevel(change.level(), subLevel)) {
                 continue;
@@ -474,23 +490,34 @@ public final class SableShipSurfaceTracker {
             if (state.includeBlock(change.pos())) {
                 BOUNDS_EXPANSIONS.incrementAndGet();
             }
-            SurfacePatch patch = new SurfacePatch(state.bounds());
-            appendAffectedBlockPatch(change.level(), change.pos(), patch, state);
-            for (Direction direction : Direction.values()) {
-                appendAffectedBlockPatch(change.level(), change.pos().relative(direction), patch, state);
-            }
-            if (!submitPatch(SimlibWorldIds.of(change.level()), state, patch, poseInput(state, subLevel))) {
-                // 队列满：变更回队重试，不丢面。
-                CHANGES.offer(change);
-                break;
-            }
+            SubLevel owner = subLevel;
+            batches.computeIfAbsent(state, ignored -> new Edits(owner, new LinkedHashMap<>()))
+                    .changes().put(change.pos(), change);
         }
+        batches.forEach((state, batch) -> {
+            Builder patch = new Builder(state.bounds());
+            batch.changes().values().removeIf(edit -> {
+                if (System.nanoTime() < deadline && appendBlock(edit.level(), edit.pos(), patch, state, true)) return false;
+                retry.add(edit);
+                return true;
+            });
+            if (!submitPatch(SimlibWorldIds.of(state.level()), state, patch, poseInput(state, batch.ship()))) {
+                retry.addAll(batch.changes().values());
+            }
+        });
+        CHANGES.addAll(retry);
     }
 
-    private static void processScans() {
+    private static int scanOffset;
+
+    private static void processScans(long deadline) {
         int remainingBlocks = MAX_SCAN_BLOCKS_PER_TICK;
-        for (ShipSurfaceState state : new ArrayList<>(STATES.values())) {
-            if (remainingBlocks <= 0) {
+        var states = new ArrayList<>(STATES.values());
+        if (states.isEmpty()) return;
+        int start = Math.floorMod(scanOffset++, states.size());
+        for (int i = 0; i < states.size(); i++) {
+            var state = states.get((start + i) % states.size());
+            if (remainingBlocks <= 0 || System.nanoTime() >= deadline) {
                 break;
             }
             if (!state.scanning()) {
@@ -501,15 +528,15 @@ public final class SableShipSurfaceTracker {
                     || !boundsValid(subLevel.getPlot().getBoundingBox())) {
                 continue;
             }
-            SurfacePatch patch = new SurfacePatch(state.bounds());
+            Builder patch = new Builder(state.bounds());
             List<BlockPos> scannedPositions = new ArrayList<>();
-            int used = state.scanStep(patch, remainingBlocks, scannedPositions);
+            int used = state.scanStep(patch, remainingBlocks, scannedPositions, deadline);
             remainingBlocks -= used;
-            if (patch.upserts().isEmpty()) {
+            if (patch.size() == 0) {
                 continue;
             }
             if (!submitPatch(SimlibWorldIds.of(state.level()), state, patch, poseInput(state, subLevel))) {
-                // 队列满：扫描游标已推进，把这些方块重新入队重做，否则面永久丢失。
+                // 队列满：扫描游标已推进，把这些方块重新入队重做，否则会跳过这批方块。
                 for (BlockPos pos : scannedPositions) {
                     CHANGES.offer(new BlockChange(state.level(), pos, null, null, state.shipId()));
                 }
@@ -562,19 +589,18 @@ public final class SableShipSurfaceTracker {
         return state;
     }
 
-    private static boolean submitPatch(String worldId, ShipSurfaceState state, SurfacePatch patch, PhysicalEntityPoseInput pose) {
-        if (patch.upserts().isEmpty() && patch.removes().isEmpty()) {
+    private static boolean submitPatch(String worldId, ShipSurfaceState state, Builder patch, PhysicalEntityPoseInput pose) {
+        if (patch.size() == 0) {
             return true;
         }
-        PhysicalEntitySurfacePatchInput patchInput = new PhysicalEntitySurfacePatchInput(
-                state.entityId(), patch.bounds(), patch.upserts(), patch.removes(), TEXTURE_RESOLUTION);
+        PhysicalEntityBlockPatchInput patchInput = patch.build(state.entityId(), TEXTURE_RESOLUTION);
+        var publishedFaces = state.knownFaces;
         boolean accepted = SimlibCore.lodServer().submit(
-                engine -> engine.applyPhysicalEntitySurfacePatch(worldId, patchInput, pose));
+                engine -> publishedFaces.set(engine.applyPhysicalEntityBlockPatch(worldId, patchInput, pose)));
         if (accepted) {
             SUBMITTED_PATCHES.incrementAndGet();
-            SUBMITTED_UPSERTS.addAndGet(patch.upserts().size());
-            SUBMITTED_REMOVES.addAndGet(patch.removes().size());
-            state.applyPatch(patch);
+            SUBMITTED_UPSERTS.addAndGet(patch.size() - patch.removes());
+            SUBMITTED_REMOVES.addAndGet(patch.removes());
         } else {
             // 队列满：调用方必须重试本补丁（回队重做），否则扫描游标推进后面永久丢失。
             REJECTED_PATCHES.incrementAndGet();
@@ -629,33 +655,28 @@ public final class SableShipSurfaceTracker {
         );
     }
 
-    private static void appendAffectedBlockPatch(ServerLevel level, BlockPos pos, SurfacePatch patch, ShipSurfaceState owner) {
-        for (Direction direction : Direction.values()) {
-            patch.remove(new ExposedGridFaceKey(pos.getX(), pos.getY(), pos.getZ(), sensorFace(direction)));
-        }
-        BlockState state = level.getBlockState(pos);
-        if (owner != null) {
-            owner.refreshTaggedRwrCell(pos, isRwrReceiverBlock(state));
-        }
+    private static boolean appendBlock(ServerLevel level, BlockPos pos, Builder patch,
+                                       ShipSurfaceState owner, boolean includeAir) {
+        return appendBlock(level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4),
+                pos, patch, owner, includeAir);
+    }
+
+    private static boolean appendBlock(LevelChunk chunk, BlockPos pos, Builder patch,
+                                       ShipSurfaceState owner, boolean includeAir) {
+        if (chunk == null) return false;
+        BlockState state = chunk.getBlockState(pos);
+        owner.refreshTaggedRwrCell(pos, isRwrReceiverBlock(state));
         SCANNED_BLOCKS.incrementAndGet();
-        if (!state.isAir()) {
-            SCANNED_NON_AIR_BLOCKS.incrementAndGet();
+        if (state.isAir()) {
+            if (includeAir) patch.set(pos.getX(), pos.getY(), pos.getZ(), null);
+            return true;
         }
-        if (!isSurfaceSolid(state)) {
-            return;
-        }
-        SCANNED_SURFACE_BLOCKS.incrementAndGet();
-        for (Direction direction : Direction.values()) {
-            BlockPos neighbor = pos.relative(direction);
-            if (isSurfaceSolid(level.getBlockState(neighbor))) {
-                continue;
-            }
-            patch.upsert(new ExposedGridFace(
-                    pos.getX(), pos.getY(), pos.getZ(), sensorFace(direction),
-                    InfraredThermalModel.blockLightToKelvin(state.getLightEmission()),
-                    0.0f, true, sensorMaterialId(state)
-            ));
-        }
+        SCANNED_NON_AIR_BLOCKS.incrementAndGet();
+        boolean solid = isSurfaceSolid(state);
+        if (solid) SCANNED_SURFACE_BLOCKS.incrementAndGet();
+        patch.set(pos.getX(), pos.getY(), pos.getZ(), new PhysicalEntityBlockPatchInput.Block(
+                solid, InfraredThermalModel.blockLightToKelvin(state.getLightEmission()), sensorMaterialId(state)));
+        return true;
     }
 
     private static boolean isSurfaceSolid(BlockState state) {
@@ -683,17 +704,6 @@ public final class SableShipSurfaceTracker {
         return SensorMaterialProfile.COMPOSITE_ID;
     }
 
-    private static SensorFace sensorFace(Direction direction) {
-        return switch (direction) {
-            case NORTH -> SensorFace.NORTH;
-            case SOUTH -> SensorFace.SOUTH;
-            case EAST -> SensorFace.EAST;
-            case WEST -> SensorFace.WEST;
-            case UP -> SensorFace.UP;
-            case DOWN -> SensorFace.DOWN;
-        };
-    }
-
     private record BlockChange(ServerLevel level, BlockPos pos, BlockState previousState, BlockState newState, UUID shipId) {
     }
 
@@ -714,9 +724,8 @@ public final class SableShipSurfaceTracker {
         private final String entityId;
         private int minX, minY, minZ, maxX, maxY, maxZ;
         private BodyBounds bounds;
-        private int scanX, scanY, scanZ;
-        private boolean scanning = true;
-        private final Map<ExposedGridFaceKey, ExposedGridFace> knownFaces = new LinkedHashMap<>();
+        private final ChunkScanCursor scan;
+        private final AtomicReference<List<ExposedGridFace>> knownFaces = new AtomicReference<>(List.of());
         private RadarTargetAttributes lastAttributes;
         private final Set<BlockPos> manualRwrCells = new LinkedHashSet<>();
         private final Set<BlockPos> taggedRwrCells = new LinkedHashSet<>();
@@ -730,7 +739,7 @@ public final class SableShipSurfaceTracker {
             this.entityId = ENTITY_PREFIX + shipId;
             this.setBounds(plotBounds.minX(), plotBounds.minY(), plotBounds.minZ(),
                     plotBounds.maxX() + 1, plotBounds.maxY() + 1, plotBounds.maxZ() + 1);
-            this.resetScan();
+            scan = new ChunkScanCursor(minX, minY, minZ, maxX, maxY, maxZ);
         }
 
         private ServerLevel level() {
@@ -831,7 +840,7 @@ public final class SableShipSurfaceTracker {
         }
 
         private boolean scanning() {
-            return scanning;
+            return scan.hasNext();
         }
 
         /** Ship was seen in the last discovery pass: reset the removal grace counter. */
@@ -874,91 +883,41 @@ public final class SableShipSurfaceTracker {
             this.bounds = new BodyBounds(new Vec3d(newMinX, newMinY, newMinZ), new Vec3d(newMaxX, newMaxY, newMaxZ));
         }
 
-        private void resetScan() {
-            scanX = minX;
-            scanY = minY;
-            scanZ = minZ;
-            scanning = true;
-        }
-
-        private int scanStep(SurfacePatch patch, int maxBlocks, List<BlockPos> scannedPositions) {
-            int used;
-            for (used = 0; scanning && used < maxBlocks && patch.upserts().size() < MAX_SCAN_FACES_PER_PATCH; used++) {
-                BlockPos pos = new BlockPos(scanX, scanY, scanZ);
+        private int scanStep(Builder patch, int maxBlocks, List<BlockPos> scannedPositions, long deadline) {
+            int used = 0;
+            LevelChunk chunk = null;
+            int lastX = 0, lastZ = 0;
+            while (scan.hasNext() && used < maxBlocks && patch.size() < MAX_SCAN_EDITS_PER_PATCH) {
+                if ((used & 31) == 0 && System.nanoTime() >= deadline) break;
+                int cx = scan.x() >> 4, cz = scan.z() >> 4;
+                if (chunk == null || cx != lastX || cz != lastZ) {
+                    lastX = cx;
+                    lastZ = cz;
+                    chunk = level.getChunkSource().getChunkNow(cx, cz);
+                }
+                BlockPos pos = new BlockPos(scan.x(), scan.y(), scan.z());
+                used++;
+                if (!appendBlock(chunk, pos, patch, this, false)) {
+                    if (!scan.deferChunk()) break;
+                    continue;
+                }
                 scannedPositions.add(pos);
-                appendAffectedBlockPatch(level, pos, patch, this);
-                advanceScan();
+                scan.advance();
             }
             return used;
         }
 
-        private void applyPatch(SurfacePatch patch) {
-            for (ExposedGridFaceKey key : patch.removes()) {
-                knownFaces.remove(key);
-            }
-            for (ExposedGridFace face : patch.upserts()) {
-                knownFaces.put(ExposedGridFaceKey.of(face), face);
-            }
-        }
-
         private int trackedFaces() {
-            return knownFaces.size();
+            return knownFaces.get().size();
         }
 
         private double totalFaceTemperatureKelvin() {
             double temperatureTotal = 0.0;
-            for (ExposedGridFace face : knownFaces.values()) {
+            for (ExposedGridFace face : knownFaces.get()) {
                 temperatureTotal += Math.max(0.0, face.temperatureKelvin());
             }
             return temperatureTotal;
         }
 
-        private void advanceScan() {
-            scanX++;
-            if (scanX < maxX) {
-                return;
-            }
-            scanX = minX;
-            scanZ++;
-            if (scanZ < maxZ) {
-                return;
-            }
-            scanZ = minZ;
-            scanY++;
-            if (scanY < maxY) {
-                return;
-            }
-            scanning = false;
-        }
-    }
-
-    private static final class SurfacePatch {
-        private final BodyBounds bounds;
-        private final List<ExposedGridFace> upserts = new ArrayList<>();
-        private final List<ExposedGridFaceKey> removes = new ArrayList<>();
-
-        private SurfacePatch(BodyBounds bounds) {
-            this.bounds = bounds;
-        }
-
-        private BodyBounds bounds() {
-            return bounds;
-        }
-
-        private List<ExposedGridFace> upserts() {
-            return upserts;
-        }
-
-        private List<ExposedGridFaceKey> removes() {
-            return removes;
-        }
-
-        private void upsert(ExposedGridFace face) {
-            upserts.add(face);
-        }
-
-        private void remove(ExposedGridFaceKey key) {
-            removes.add(key);
-        }
     }
 }

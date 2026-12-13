@@ -31,6 +31,7 @@ final class FlatHeightFieldRegion {
     private final boolean exactSubcellsAvailable;
     private final short[] tileMax16;
     private final short[] tileMax64;
+    private final short maxSubcellY;
 
     private FlatHeightFieldRegion(
             int regionX,
@@ -55,6 +56,15 @@ final class FlatHeightFieldRegion {
         Arrays.fill(tileMax16, FlatHeightField.NO_TERRAIN);
         Arrays.fill(tileMax64, FlatHeightField.NO_TERRAIN);
         buildTiles();
+        short maxY = FlatHeightField.NO_TERRAIN;
+        for (short tileMax : tileMax64) {
+            maxY = (short) Math.max(maxY, tileMax);
+        }
+        // Exact islands are authoritative, including canopy masks at their cell position.
+        for (short exactY : exactSubcellYs) {
+            maxY = (short) Math.max(maxY, exactY);
+        }
+        this.maxSubcellY = maxY;
     }
 
     /** Builds one region from the renderable terrain cells whose chunks fall inside it. */
@@ -190,6 +200,10 @@ final class FlatHeightFieldRegion {
 
     short tileMax64At(int localTileX, int localTileZ) {
         return tileMax64[localTileZ * TILE64_PER_SIDE + localTileX];
+    }
+
+    short maxSubcellY() {
+        return maxSubcellY;
     }
 
     long estimatedBytes() {

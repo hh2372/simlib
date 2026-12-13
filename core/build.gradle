@@ -24,6 +24,9 @@ dependencies {
 
 test {
     useJUnitPlatform()
+    if (project.hasProperty('irRayDiagnostics')) {
+        systemProperty 'simlib.ir.rayDiagnostics', project.property('irRayDiagnostics')
+    }
     // Structured noise terrain (+-50 relief, bridge/port) builds denser heightfields,
     // so 128-chunk scenario worlds need more than the default worker heap.
     maxHeapSize = findProperty('testMaxHeap') ?: '2g'
@@ -37,7 +40,7 @@ javadoc {
         // The codebase documents API semantics in the overview and contract docs;
         // keep javadoc generation tolerant of missing comments / loose HTML.
         addStringOption('Xdoclint:none', '-quiet')
-        title = "SimLib core API ${version}"
+        title = "SimLib core API ${project.version}"
     }
 }
 
@@ -114,6 +117,16 @@ tasks.register('runOcclusionStressBenchmark', JavaExec) {
             "--opaqueThreshold=${findProperty('opaqueThreshold') ?: 0.5}",
             "--seed=${findProperty('seed') ?: 7}"
     )
+}
+
+tasks.register('runTerrainStorageBenchmark', JavaExec) {
+    group = 'simlib'
+    description = 'Measure SLOR3 capacity and cache using a read-only MCA corpus.'
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.verr1.simlib.core.world.TerrainStorageBenchmark'
+    maxHeapSize = '3g'
+    args(findProperty('mcaDir') ?: '', findProperty('terrainCount') ?: '1000000', findProperty('terrainReplay') ?: '')
 }
 
 tasks.register('runRaycastComparisonBenchmark', JavaExec) {
@@ -286,10 +299,12 @@ tasks.register('runRealBackendCeiling', JavaExec) {
     systemProperty 'simlib.lod.parallel', findProperty('parallel') ?: true
     systemProperty 'simlib.lod.parallelWorkers', findProperty('parallelWorkers') ?: 0
     systemProperty 'simlib.ir.debugTiming', findProperty('irDebugTiming') ?: false
+    systemProperty 'simlib.ir.rayDiagnostics', findProperty('irRayDiagnostics') ?: false
     systemProperty 'simlib.capture.debugTiming', findProperty('captureDebugTiming') ?: false
     systemProperty 'simlib.sensor.entityStaticCache', findProperty('entityStaticCache') ?: true
     args(
             "--vessels=${findProperty('vessels') ?: 10}",
+            "--seekerCounts=${findProperty('seekerCounts') ?: '25,50,100,150,200'}",
             "--frames=${findProperty('frames') ?: 40}",
             "--warmup=${findProperty('warmup') ?: 5}",
             "--radiusChunks=${findProperty('radiusChunks') ?: 128}",
@@ -314,7 +329,7 @@ tasks.register('runBedrockDiagnostic', JavaExec) {
     mainClass = 'com.verr1.simlib.core.lod.BedrockDiagnostic'
     workingDir = rootProject.projectDir
     args(
-            project.findProperty('regionDir') ?: "${rootProject.projectDir}/../modsself/run/saves/新的世界/region",
+            project.findProperty('regionDir') ?: "${rootProject.projectDir}/region",
             project.findProperty('chunkX') ?: 0,
             project.findProperty('chunkZ') ?: 0,
             project.findProperty('cellY') ?: -16
@@ -329,7 +344,7 @@ tasks.register('runVoidBedrockDiagnostic', JavaExec) {
     mainClass = 'com.verr1.simlib.core.lod.VoidBedrockDiagnostic'
     workingDir = rootProject.projectDir
     args(
-            project.findProperty('regionDir') ?: "${rootProject.projectDir}/../modsself/run/saves/新的世界/region",
+            project.findProperty('regionDir') ?: "${rootProject.projectDir}/region",
             project.findProperty('chunkX') ?: 0,
             project.findProperty('chunkZ') ?: 0
     )
@@ -343,21 +358,9 @@ tasks.register('runSectionDiagnostic', JavaExec) {
     mainClass = 'com.verr1.simlib.core.lod.SectionDiagnostic'
     workingDir = rootProject.projectDir
     args(
-            project.findProperty('regionDir') ?: "${rootProject.projectDir}/../modsself/run/saves/新的世界/region",
+            project.findProperty('regionDir') ?: "${rootProject.projectDir}/region",
             project.findProperty('chunkX') ?: 0,
             project.findProperty('chunkZ') ?: 0
-    )
-}
-
-tasks.register('runHudFrameBenchmark', JavaExec) {
-    group = 'simlib'
-    description = 'Run the HUD frame build/interpolate benchmark.'
-    dependsOn classes
-    classpath = sourceSets.main.runtimeClasspath
-    mainClass = 'com.verr1.simlib.core.hud.HudFrameBenchmark'
-    args(
-            findProperty('commands') ?: 20_000,
-            findProperty('iterations') ?: 200
     )
 }
 

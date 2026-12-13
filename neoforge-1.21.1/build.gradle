@@ -53,6 +53,7 @@ sourceSets {
     main {
         java {
             srcDir project(':core').file('src/main/java')
+            srcDir project(':core').file('src/minecraft/java')
         }
         resources {
             srcDir project(':core').file('src/main/resources')
@@ -62,7 +63,7 @@ sourceSets {
 }
 
 // Sable (NeoForge Valkyrien Skies successor) ship import. The sable-common artifact is built
-// locally from E:/mod/sable-main (`gradlew :common:jar :common:publishToMavenLocal`); the
+// from Sable sources (`gradlew :common:jar :common:publishToMavenLocal`); the
 // companion math library comes from ryanhcode's maven. Both are compileOnly: at runtime the
 // classes are provided by the installed Sable mod, and SableBridge stays inert without it.
 repositories {
@@ -76,6 +77,15 @@ repositories {
     }
 }
 
+configurations {
+    // Resolves the Sable mod jar for dev runs only; never published and never on the compile
+    // classpath (compilation stays on the compileOnly sable-common/companion artifacts).
+    sableRuntime {
+        canBeConsumed = false
+        canBeResolved = true
+    }
+}
+
 dependencies {
     compileOnly("dev.ryanhcode.sable:sable-common-${neoforge_minecraft_version}:${sable_version}") {
         transitive = false
@@ -83,6 +93,32 @@ dependencies {
     compileOnly("dev.ryanhcode.sable-companion:sable-companion-common-${neoforge_minecraft_version}:${sable_companion_version}") {
         transitive = false
     }
+    // Runtime Sable for dev runs: the released full jar from RyanHCode's maven embeds
+    // sable-companion and veil as Jar-in-Jar entries, so a single transitive=false dependency
+    // is enough. transitive=false keeps the POM's optional create/ponder/flywheel/registrate
+    // entries out of the resolution.
+    sableRuntime("dev.ryanhcode.sable:sable-neoforge-${neoforge_minecraft_version}:${sable_version}") {
+        transitive = false
+    }
+}
+
+// Installs Sable into the shared dev game dir's mods folder so runClient/runServer/runData load
+// it through the standard mods-folder locator. Plain classpath entries (additionalRuntimeClasspath)
+// become automatic modules of the dev game layer, and FML refuses to load those as mods, so the
+// mods folder is the only reliable way to get Sable into the dev runs. The task only touches
+// sable-neoforge-*.jar files and leaves everything else in run/mods (e.g. spark) untouched.
+def installSableToRunMods = tasks.register('installSableToRunMods', Copy) {
+    group = 'simlib'
+    description = 'Installs the Sable runtime mod jar into run/mods for the dev runs.'
+    doFirst {
+        delete fileTree('run/mods').matching { include 'sable-neoforge-*.jar' }
+    }
+    from configurations.sableRuntime
+    into file('run/mods')
+}
+
+neoForge.runs.configureEach {
+    taskBefore installSableToRunMods
 }
 
 def replaceProperties = [

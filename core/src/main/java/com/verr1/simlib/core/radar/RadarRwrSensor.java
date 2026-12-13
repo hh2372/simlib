@@ -18,7 +18,7 @@ import java.util.function.BiPredicate;
  * share the same emission list without overwriting each other.
  *
  * <p>Two entry points exist. {@link #update(String, List, Vec3d, Vec3d, Vec3d, Set, long)} is the
- * omnidirectional form used by HUD and viewer probes: any emission in range warns the receiver.
+ * omnidirectional form used by viewer probes: any emission in range warns the receiver.
  * {@link #evaluate(RadarRwrReceiver, List, BiPredicate, long)} is the marked-block form: an
  * emission must actually illuminate the antenna, then pass IFF, power and band gates before an
  * alert is raised. The second form reports rejected evaluations as {@link RadarRwrAlert} verdicts

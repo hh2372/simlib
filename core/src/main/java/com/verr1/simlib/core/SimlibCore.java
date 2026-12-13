@@ -3,14 +3,12 @@ package com.verr1.simlib.core;
 
 import com.verr1.simlib.core.world.LodWorld;
 import com.verr1.simlib.core.debug.LodDebugWebServer;
-import com.verr1.simlib.core.hud.TerrainHeightmapStore;
 import com.verr1.simlib.core.world.LodWorldServer;
 import com.verr1.simlib.core.world.LodWorldEngine;
 
 public final class SimlibCore {
     private static final LodWorldServer LOD_SERVER = LodWorldServer.createDefault();
     private static final LodDebugWebServer LOD_DEBUG_WEB = LodDebugWebServer.createDefault(LOD_SERVER);
-    private static final TerrainHeightmapStore CLIENT_HEIGHTMAP = new TerrainHeightmapStore();
 
     private SimlibCore() {
     }
@@ -30,11 +28,6 @@ public final class SimlibCore {
 
     public static LodDebugWebServer lodDebugWeb() {
         return LOD_DEBUG_WEB;
-    }
-
-    /** Compact height fields received on the client; server never reads this store. */
-    public static TerrainHeightmapStore clientHeightmap() {
-        return CLIENT_HEIGHTMAP;
     }
 
     public static void start() {
@@ -62,8 +55,8 @@ public final class SimlibCore {
      * previous save's state through the static singleton.
      */
     public static void clearWorldStates() {
-        LOD_SERVER.engine().clear();
         LOD_DEBUG_WEB.stop();
+        LOD_SERVER.endSession();
     }
 
     public static void shutdown() {

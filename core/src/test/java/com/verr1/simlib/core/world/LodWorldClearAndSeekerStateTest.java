@@ -119,7 +119,7 @@ class LodWorldClearAndSeekerStateTest {
     void clearSeekerStateDropsPerSeekerBookkeeping() throws Exception {
         LodWorld world = new LodWorld("clear-seeker-state", 4.0, () -> {});
         world.searchSeeker(new SeekerQuery(
-                "hud-ir:player-1",
+                "test-ir:player-1",
                 new Vec3d(0.0, 2.0, 0.0),
                 new Vec3d(0.0, 0.0, 1.0),
                 new Vec3d(0.0, 1.0, 0.0),
@@ -127,10 +127,10 @@ class LodWorldClearAndSeekerStateTest {
                 SeekerMode.SEARCH,
                 new SeekerBudget(8, 1, 8, 4, 4),
                 null, "seeker-body", 0.5));
-        world.recordIrOutputDelivery("hud-ir:player-1", 1_000_000_000L, 1_020_000_000L);
+        world.recordIrOutputDelivery("test-ir:player-1", 1_000_000_000L, 1_020_000_000L);
         SeekerResultCache cache = field(world, "seekerResultCache");
         cache.update("clear-seeker-state", new SeekerQuery(
-                "hud-ir:player-1",
+                "test-ir:player-1",
                 new Vec3d(0.0, 2.0, 0.0),
                 new Vec3d(0.0, 0.0, 1.0),
                 new Vec3d(0.0, 1.0, 0.0),
@@ -139,11 +139,11 @@ class LodWorldClearAndSeekerStateTest {
                 new SeekerBudget(8, 1, 8, 4, 4),
                 null, "seeker-body", 0.5),
                 new com.verr1.simlib.core.infrared.SeekerSearchResult(
-                        "hud-ir:player-1", List.of(), 0, 0, 0, 1L, 1L, 1L), 1L);
+                        "test-ir:player-1", List.of(), 0, 0, 0, 1L, 1L, 1L), 1L);
         assertEquals(1, mapField(world, "seekerTicks").size());
         assertEquals(1, cache.scopeCount());
 
-        world.clearSeekerState("hud-ir:player-1");
+        world.clearSeekerState("test-ir:player-1");
 
         assertEquals(0, mapField(world, "seekerTicks").size());
         assertEquals(0, cache.scopeCount());
@@ -154,11 +154,11 @@ class LodWorldClearAndSeekerStateTest {
     @Test
     void clearGameplayRadarAlsoDropsSeekerBookkeeping() throws Exception {
         LodWorld world = new LodWorld("clear-gameplay-radar-seeker", 4.0, () -> {});
-        world.recordRadarOutputDelivery("hud-search:player-1", 1_000_000_000L, 1_020_000_000L);
+        world.recordRadarOutputDelivery("test-search:player-1", 1_000_000_000L, 1_020_000_000L);
         SensorLatencyTracker tracker = field(world, "sensorLatencyTracker");
         assertEquals(1, mapField(tracker, "estimates").size());
 
-        world.clearGameplayRadar("hud-search:player-1");
+        world.clearGameplayRadar("test-search:player-1");
 
         assertEquals(0, mapField(tracker, "estimates").size(),
                 "controller removal must also drop the radar's latency estimate");

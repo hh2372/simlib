@@ -12,13 +12,16 @@ import java.util.concurrent.ConcurrentHashMap;
 /** Backend for the viewer's full-world, multi-LOD terrain stream. */
 public final class TerrainTileService {
     public static final int TILE_CHUNKS = 8;
-    public static final int[] LOD_STEPS = {1, 2, 4, 8, 16};
+    public static final int[] LOD_STEPS = {1, 2, 4, 8, 16, 32};
+    private static final int[] LEGACY_STEPS = {1, 2, 4, 8, 16};
     private static final long DEFAULT_CACHE_BYTES = 256L * 1024L * 1024L;
 
     private final LodWorldServer lodServer;
     private final long maxCacheBytes;
     private final int maxSourceChunks;
     private final Map<String, WorldIndex> worldIndexes = new ConcurrentHashMap<>();
+    private record LegacyWindow(int x, int z, WorldIndex index) {}
+    private final Map<String, LegacyWindow> startupWindows = new ConcurrentHashMap<>();
     private final LinkedHashMap<CacheKey, byte[]> encodedCache = new LinkedHashMap<>(64, 0.75f, true);
     private final LinkedHashMap<SourceKey, LodTerrainChunk> sourceChunkCache = new LinkedHashMap<>(256, 0.75f, true);
     private final Object[] buildLocks = new Object[64];
@@ -40,22 +43,91 @@ public final class TerrainTileService {
     }
 
     public String manifestJson(String worldId) {
-        WorldIndex index = index(worldId);
+        TerrainStore pages = lodServer.engine().terrainPages(worldId);
+        return manifestJson(worldId, pages, index(worldId), false);
+    }
+
+    /** A bounded first view. No global traversal, file reads or ray-cache promotions on v3. */
+    public String nearbyManifestJson(String worldId, int centerX, int centerZ) {
+        TerrainStore pages = lodServer.engine().terrainPages(worldId);
+        if (pages == null) {
+            WorldIndex window = legacyWindow(worldId, centerX, centerZ);
+            startupWindows.put(worldId, new LegacyWindow(centerX, centerZ, window));
+            return manifestJson(worldId, null, window, true);
+        }
+        long version = pages.contentVersion;
+        TerrainSpatialIndex tree = pages.capture().tree;
+        List<TileInfo> tiles = new ArrayList<>(9);
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                int tx = centerX + dx, tz = centerZ + dz;
+                TileAccumulator tile = new TileAccumulator(tx, tz);
+                // Match the full tree visit order (4x4 subtrees, then their pages).
+                for (int z = 0; z < TILE_CHUNKS; z += 4) {
+                    for (int x = 0; x < TILE_CHUNKS; x += 4) {
+                        int cx = tx * TILE_CHUNKS + x, cz = tz * TILE_CHUNKS + z;
+                        for (int i = 0; i < 16; i++) {
+                            int px = cx + (i & 3), pz = cz + (i >> 2);
+                            var page = tree.page(px, pz);
+                            if (page != null && page.min() <= page.max()) tile.add(px, pz, page.version());
+                        }
+                    }
+                }
+                if (tile.count > 0) tiles.add(tile.finish());
+            }
+        }
+        return manifestJson(worldId, pages, new WorldIndex(version, Map.of(), tiles), true);
+    }
+
+    private WorldIndex legacyWindow(String worldId, int centerX, int centerZ) {
+        long version = lodServer.terrainVersion(worldId);
+        // Include a halo for the widest legacy LOD, but enumerate only the inner tiles.
+        int halo = (LEGACY_STEPS[LEGACY_STEPS.length - 1] + 7) / 8;
+        int minX = (centerX - 1) * TILE_CHUNKS - halo, minZ = (centerZ - 1) * TILE_CHUNKS - halo;
+        int maxX = (centerX + 2) * TILE_CHUNKS + halo - 1, maxZ = (centerZ + 2) * TILE_CHUNKS + halo - 1;
+        var engine = lodServer.engine();
+        var chunks = engine.terrainStore().windowInfos(worldId, minX, minZ, maxX, maxZ);
+        Map<Long, TileAccumulator> tiles = new LinkedHashMap<>();
+        for (int x = minX; x <= maxX; x++) for (int z = minZ; z <= maxZ; z++) {
+            long key = pair(x,z);
+            var memory = engine.terrainChunk(worldId, x, z).orElse(null);
+            if (memory != null) chunks.put(key, new LodTerrainSnapshot.ChunkInfo(x,z,memory.version(),0,0));
+            var info = chunks.get(key);
+            if (info == null) continue;
+            int tx = Math.floorDiv(x, TILE_CHUNKS), tz = Math.floorDiv(z, TILE_CHUNKS);
+            if (Math.abs(tx - centerX) <= 1 && Math.abs(tz - centerZ) <= 1) {
+                tiles.computeIfAbsent(pair(tx,tz), k -> new TileAccumulator(tx,tz)).add(x,z,info.version());
+            }
+        }
+        return new WorldIndex(version, chunks, tiles.values().stream().map(TileAccumulator::finish).toList());
+    }
+
+    private WorldIndex legacyTileIndex(String worldId, int x, int z) {
+        LegacyWindow window = startupWindows.get(worldId);
+        if (window != null && Math.abs((long)x - window.x) <= 1 && Math.abs((long)z - window.z) <= 1
+                && window.index.terrainVersion == lodServer.terrainVersion(worldId)) return window.index;
+        return index(worldId);
+    }
+
+    private String manifestJson(String worldId, TerrainStore pages, WorldIndex index, boolean partial) {
+        int[] steps = pages == null ? LEGACY_STEPS : LOD_STEPS;
+        float scale = pages == null ? TerrainTileMesh.POSITION_SCALE : 1f;
         StringBuilder json = new StringBuilder(512 + index.tiles.size() * 88);
         json.append('{');
         json.append("\"formatVersion\":1,");
+        if (partial) json.append("\"partial\":true,");
         json.append("\"worldId\":\"").append(escape(worldId)).append("\",");
         json.append("\"terrainVersion\":").append(index.terrainVersion).append(',');
         json.append("\"tileChunks\":").append(TILE_CHUNKS).append(',');
-        json.append("\"positionScale\":").append(TerrainTileMesh.POSITION_SCALE).append(',');
+        json.append("\"positionScale\":").append(scale).append(',');
         json.append("\"lods\":[");
-        for (int level = 0; level < LOD_STEPS.length; level++) {
+        for (int level = 0; level < steps.length; level++) {
             if (level > 0) {
                 json.append(',');
             }
             json.append("{\"level\":").append(level)
-                    .append(",\"step\":").append(LOD_STEPS[level])
-                    .append(",\"voxelSize\":").append(LOD_STEPS[level] * TerrainTileMesh.POSITION_SCALE)
+                    .append(",\"step\":").append(steps[level])
+                    .append(",\"voxelSize\":").append(steps[level] * scale)
                     .append('}');
         }
         json.append("],\"tiles\":[");
@@ -79,11 +151,30 @@ public final class TerrainTileService {
         return json.toString();
     }
 
+    /** Cache promotion and eviction must not request new meshes. */
+    public long contentVersion(String worldId) {
+        var pages=lodServer.engine().terrainPages(worldId);
+        return pages==null ? lodServer.terrainVersion(worldId) : pages.contentVersion;
+    }
+
+    public String diagnostics(String worldId) {
+        TerrainStore pages=lodServer.engine().terrainPages(worldId);
+        if (pages==null) return "{}";
+        var d=pages.diagnostics();
+        return "{\"bytes\":"+d.bytes()+",\"budget\":"+d.budget()+",\"disk\":"+d.diskBytes()
+                +",\"hits\":"+d.hits()+",\"misses\":"+d.misses()+",\"loads\":"+d.loads()
+                +",\"loadNanos\":"+d.loadNanos()+",\"queued\":"+d.queued()+",\"dirty\":"+d.dirty()
+                +",\"errors\":"+d.errors()+",\"scanned\":"+d.scanned()+",\"total\":"+d.total()
+                +",\"baked\":"+d.baked()+"}";
+    }
+
     public byte[] tile(String worldId, int tileX, int tileZ, int lodLevel) {
-        int level = Math.max(0, Math.min(LOD_STEPS.length - 1, lodLevel));
+        TerrainStore pages = lodServer.engine().terrainPages(worldId);
+        int level = Math.max(0, Math.min((pages==null ? LEGACY_STEPS : LOD_STEPS).length - 1, lodLevel));
         int lodStep = LOD_STEPS[level];
-        WorldIndex index = index(worldId);
-        List<LodTerrainSnapshot.ChunkInfo> relevant = relevantChunks(index, tileX, tileZ, lodStep);
+        WorldIndex index = pages==null ? legacyTileIndex(worldId, tileX, tileZ) : new WorldIndex(pages.contentVersion,Map.of(),List.of());
+        List<LodTerrainSnapshot.ChunkInfo> relevant = relevantChunks(index, tileX, tileZ,
+                pages == null ? lodStep : Math.max(1,lodStep/2), pages==null ? null : pages.capture().tree);
         long contentVersion = contentVersion(tileX, tileZ, lodStep, relevant);
         CacheKey key = new CacheKey(worldId, tileX, tileZ, level, contentVersion);
         byte[] cached = cacheGet(key);
@@ -96,6 +187,12 @@ public final class TerrainTileService {
             cached = cacheGetWithoutStats(key);
             if (cached != null) {
                 return cached;
+            }
+            if (pages != null) {
+                byte[] encoded = SlmtEncoder.encode(TerrainTileMeshBuilder.buildPages(pages,relevant,
+                        tileX,tileZ,TILE_CHUNKS,lodStep,index.terrainVersion,contentVersion));
+                cachePut(key,encoded);
+                return encoded;
             }
             List<LodTerrainChunk> chunks = loadSourceChunks(worldId, relevant);
             TerrainTileMesh mesh = TerrainTileMeshBuilder.build(
@@ -115,6 +212,7 @@ public final class TerrainTileService {
 
     public void clear() {
         worldIndexes.clear();
+        startupWindows.clear();
         synchronized (encodedCache) {
             encodedCache.clear();
             cacheBytes = 0L;
@@ -149,7 +247,8 @@ public final class TerrainTileService {
     }
 
     private WorldIndex index(String worldId) {
-        long terrainVersion = lodServer.terrainVersion(worldId);
+        TerrainStore pages = lodServer.engine().terrainPages(worldId);
+        long terrainVersion = pages == null ? lodServer.terrainVersion(worldId) : pages.contentVersion;
         WorldIndex current = worldIndexes.get(worldId);
         if (current != null && current.terrainVersion == terrainVersion) {
             return current;
@@ -157,6 +256,17 @@ public final class TerrainTileService {
         return worldIndexes.compute(worldId, (ignored, existing) -> {
             if (existing != null && existing.terrainVersion == terrainVersion) {
                 return existing;
+            }
+            if (pages != null) {
+                Map<Long, TileAccumulator> tiles=new HashMap<>();
+                pages.capture().tree.visit((x,z,p) -> {
+                    if (p.min()>p.max()) return;
+                    int tx=Math.floorDiv(x,TILE_CHUNKS),tz=Math.floorDiv(z,TILE_CHUNKS);
+                    tiles.computeIfAbsent(pair(tx,tz), k -> new TileAccumulator(tx,tz))
+                            .add(x, z, p.version());
+                });
+                return new WorldIndex(terrainVersion,Map.of(),tiles.values().stream().map(TileAccumulator::finish)
+                        .sorted(Comparator.comparingInt(TileInfo::tileX).thenComparingInt(TileInfo::tileZ)).toList());
             }
             LodTerrainSnapshot.ChunkInfoPage page = lodServer.terrainChunkInfoPageIncludingStored(
                     worldId, 0.0, 0.0, Double.MAX_VALUE, Integer.MAX_VALUE);
@@ -171,7 +281,7 @@ public final class TerrainTileService {
                 int tileX = Math.floorDiv(info.chunkX(), TILE_CHUNKS);
                 int tileZ = Math.floorDiv(info.chunkZ(), TILE_CHUNKS);
                 tileAccumulators.computeIfAbsent(pair(tileX, tileZ), ignoredKey -> new TileAccumulator(tileX, tileZ))
-                        .add(info);
+                        .add(info.chunkX(), info.chunkZ(), info.version());
             }
             List<TileInfo> tiles = tileAccumulators.values().stream()
                     .map(TileAccumulator::finish)
@@ -236,7 +346,7 @@ public final class TerrainTileService {
             WorldIndex index,
             int tileX,
             int tileZ,
-            int lodStep
+            int lodStep, TerrainSpatialIndex tree
     ) {
         int haloChunks = Math.max(1, (lodStep + 7) / 8);
         int minChunkX = tileX * TILE_CHUNKS - haloChunks;
@@ -246,6 +356,12 @@ public final class TerrainTileService {
         List<LodTerrainSnapshot.ChunkInfo> relevant = new ArrayList<>();
         for (int chunkX = minChunkX; chunkX < maxChunkX; chunkX++) {
             for (int chunkZ = minChunkZ; chunkZ < maxChunkZ; chunkZ++) {
+                if (tree!=null) {
+                    var p=tree.page(chunkX,chunkZ);
+                    if (p!=null && p.min()<=p.max())
+                        relevant.add(new LodTerrainSnapshot.ChunkInfo(chunkX,chunkZ,p.version(),p.version(),1));
+                    continue;
+                }
                 LodTerrainSnapshot.ChunkInfo info = index.byPosition.get(pair(chunkX, chunkZ));
                 if (info != null) {
                     relevant.add(info);
@@ -328,7 +444,7 @@ public final class TerrainTileService {
     }
 
     private static long pair(int x, int z) {
-        return ((long) x << 32) | (z & 0xffffffffL);
+        return TerrainSpatialIndex.key(x,z);
     }
 
     private static String escape(String value) {
@@ -364,10 +480,10 @@ public final class TerrainTileService {
             this.tileZ = tileZ;
         }
 
-        void add(LodTerrainSnapshot.ChunkInfo info) {
-            version = mix(version, info.chunkX());
-            version = mix(version, info.chunkZ());
-            version = mix(version, info.version());
+        void add(int x, int z, long chunkVersion) {
+            version = mix(version, x);
+            version = mix(version, z);
+            version = mix(version, chunkVersion);
             count++;
         }
 

@@ -32,10 +32,12 @@ public abstract class LevelChunkMixin {
         if (previous == null || previous == state || previous.equals(state)) {
             return;
         }
-        SimlibForgeMod.onChunkBlockStateChanged(level, pos.immutable());
+        if (!SimlibForgeMod.serverWorkEnabled || !(level instanceof net.minecraft.server.level.ServerLevel)) return;
         Ship ship = VSGameUtilsKt.getShipManagingPos(level, pos);
         if (ship != null) {
             VsShipSurfaceTracker.onVsBlockStateChanged(level, pos, previous, state, ship);
+        } else {
+            SimlibForgeMod.onTerrainBlockChanged(level, pos);
         }
     }
 }

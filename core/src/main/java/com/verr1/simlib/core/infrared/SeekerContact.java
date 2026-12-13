@@ -7,7 +7,7 @@ import java.util.Objects;
 
 /**
  * One resolved seeker contact. Beside the legacy unsigned {@link #angleErrorRadians()} the
- * contact now carries a contact-level line of sight (2026-08-21): {@link #lineOfSight()} is the
+ * contact now carries a contact-level line of sight: {@link #lineOfSight()} is the
  * unit vector from the seeker origin toward the contact center at capture time, and
  * {@link #signedAzimuthRadians()} / {@link #signedElevationRadians()} are the same direction
  * expressed in the seeker attitude basis using the radar-side convention

@@ -3,6 +3,7 @@ package com.verr1.simlib.core.debug;
 import com.verr1.simlib.core.world.LodTerrainCell;
 import com.verr1.simlib.core.world.LodTerrainChunk;
 import com.verr1.simlib.core.world.LodWorldServer;
+import com.verr1.simlib.core.world.TerrainTileService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -58,6 +59,28 @@ class GameWorldTerrainStreamTest {
                 System.out.println("TILE len=" + tile.length() + " head="
                         + tile.substring(0, Math.min(120, tile.length())));
                 assertTrue(tile.length() > 64, "tile body must carry mesh data");
+            }
+        }
+    }
+
+    @Test
+    void startupWindowMatchesLegacyFullIndexAcrossRegionBoundary() {
+        try (var server = LodWorldServer.createForTerrainRoot(temporaryDirectory)) {
+            String world = "minecraft_overworld";
+            server.engine().terrainStore().saveAll(world,
+                    List.of(chunk(-33, 0), chunk(-32, 0), chunk(-31, 0), chunk(70, 0)));
+            server.engine().world(world).loadTerrainChunks(List.of(chunk(-30, 0)));
+            var local = new TerrainTileService(server);
+            var full = new TerrainTileService(server);
+            String window = local.nearbyManifestJson(world, -4, 0);
+            String all = full.manifestJson(world);
+            assertTrue(window.contains("\"partial\":true"));
+            assertTrue(window.contains("\"x\":-5,") && window.contains("\"x\":-4,"));
+            assertTrue(!window.contains("\"x\":8,") && all.contains("\"x\":8,"));
+            for (int level = 0; level <= 4; level++) {
+                byte[] first = local.tile(world, -4, 0, level);
+                assertTrue(first.length > 64);
+                org.junit.jupiter.api.Assertions.assertArrayEquals(full.tile(world, -4, 0, level), first);
             }
         }
     }

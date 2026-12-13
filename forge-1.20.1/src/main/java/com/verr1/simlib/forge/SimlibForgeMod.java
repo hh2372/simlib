@@ -1,5 +1,7 @@
 package com.verr1.simlib.forge;
 
+import com.verr1.simlib.minecraft.SimlibFeedback;
+import com.verr1.simlib.minecraft.SimlibSync;
 import com.mojang.brigadier.Command;
 import com.mojang.brigadier.context.CommandContext;
 import com.verr1.simlib.core.SimlibCore;
@@ -14,9 +16,6 @@ import com.verr1.simlib.forge.block.SimlibRadarBlocks;
 import com.verr1.simlib.forge.camera.CameraInteractionHandler;
 import com.verr1.simlib.forge.camera.LockMarkers;
 import com.verr1.simlib.forge.camera.SimlibCameraRegistry;
-import com.verr1.simlib.forge.hud.SimlibHudRenderer;
-import com.verr1.simlib.forge.network.HeightfieldNetwork;
-import com.verr1.simlib.forge.network.SensorFrameNetwork;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
@@ -34,13 +33,11 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
-import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.RegisterCommandsEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.EntityJoinLevelEvent;
 import net.minecraftforge.event.entity.EntityLeaveLevelEvent;
-import net.minecraftforge.event.entity.player.PlayerEvent;
 import net.minecraftforge.event.level.BlockEvent;
 import net.minecraftforge.event.level.ChunkEvent;
 import net.minecraftforge.event.server.ServerStartedEvent;
@@ -49,7 +46,6 @@ import net.minecraftforge.eventbus.api.IEventBus;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
-import net.minecraftforge.fml.loading.FMLEnvironment;
 import org.valkyrienskies.mod.common.VSGameUtilsKt;
 
 import java.io.IOException;
@@ -76,23 +72,14 @@ public final class SimlibForgeMod {
     private static volatile MinecraftTerrainLodBridge activeTerrainLodBridge;
     private final MinecraftTerrainLodBridge terrainLodBridge = new MinecraftTerrainLodBridge();
     private final Map<String, IrDebugRecorder> irDebugRecorders = new ConcurrentHashMap<>();
-    // 专用服务器修复（2026-08-21）：SimlibHudRenderer 的字段/签名引用客户端类（GuiGraphics 等），
-    // 在 DEDICATED_SERVER 上类加载即被 FML RuntimeDistCleaner 拒绝，导致整个模组构造失败。
-    // HUD 链路当前由 hudEnabled=false 静默，服务端持 null；未来要在专用服重开 HUD 需先把
-    // 服务端帧生产与客户端渲染拆类。客户端行为不变。
-    private final SimlibHudRenderer hudRenderer = FMLEnvironment.dist == Dist.CLIENT
-            ? SimlibHudRenderer.INSTANCE
-            : null;
     private final LodEntityTripleBuffer entityTripleBuffer = new LodEntityTripleBuffer();
-    // 实体差分状态按维度 worldId 分桶（2026-08-18 修复）：此前两张表全维度共享，每个维度的
-    // “未见即移除”扫描会把其他维度实体的哈希互相清空，差分每 tick 失效、全部实体全量重捕。
-    // 分桶后移除判定只在同维度键集上进行；实体跨维度旅行天然表现为旧维度移除 + 新维度新增。
+    // 实体状态按维度分桶，跨维度移动对应旧维度移除和新维度添加。
     private final Map<String, Map<UUID, Long>> entityStateHashes = new ConcurrentHashMap<>();
     private final Map<String, Set<UUID>> playerEntityIds = new ConcurrentHashMap<>();
     /*
-     * 事件驱动实体注册表（2026-08-21，替代 level.getAllEntities() 每 tick 轮询）：
+     * 事件驱动实体注册表：
      * getAllEntities 只返回区块可见实体，玩家局受视距/模拟距离限制（默认 12 区块 =
-     * 192 格），矿车/船/导弹等 MC 实体超出后不再进入 LOD 世界（mwr 实测 200 格断崖）。
+     * 192 格），矿车/船/导弹等 MC 实体超出后不再进入 LOD 世界。
      * 现在 EntityJoinLevelEvent 注册（持强引用）；任何 EntityLeaveLevelEvent（包括区块
      * 卸载）都先从 LOD 世界移除，区块重载时由新的 join 事件重新注册。这样 LOD 只保留
      * 当前游戏加载区的实体，不会让远区冻结实体长期占据传感器索引。
@@ -101,10 +88,9 @@ public final class SimlibForgeMod {
     private volatile boolean entityRegistryNeedsReseed = true;
     private final ConcurrentLinkedQueue<EntityFrameUpdate> pendingEntityFrames = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean entityFrameDispatchScheduled = new AtomicBoolean(false);
-    private final Set<UUID> heightfieldSyncedPlayers = ConcurrentHashMap.newKeySet();
 
     /**
-     * 诊断总开关（2026-08-13 新增）：false 时跳过 SimLib 全部服务端逐 tick 与事件侧数据接入，
+     * 诊断总开关：false 时跳过 SimLib 全部服务端逐 tick 与事件侧数据接入，
      * 用于 A/B 判断服务端线程卡顿（如 VS 物理队列告警、退出卡保存）是否由 SimLib 引起。
      * 单人游戏与整合服务端同 JVM，客户端指令 {@code /simlibtick on|off} 可实时切换；默认 true。
      * 关闭期间已加载的 chunk 不会重新触发装载事件，重新开启后建议重进世界补齐数据。
@@ -116,27 +102,25 @@ public final class SimlibForgeMod {
         // Forge 47 only supports no-arg or FMLModLoadingContext constructors (verified in
         // FMLModContainer.constructMod); IEventBus constructor injection is a NeoForge feature.
         IEventBus modEventBus = FMLJavaModLoadingContext.get().getModEventBus();
+        SyncNetwork.register();
         SimlibRadarBlocks.BLOCKS.register(modEventBus);
         SimlibRadarBlocks.ITEMS.register(modEventBus);
         SimlibRadarBlocks.BLOCK_ENTITIES.register(modEventBus);
         SimlibCameraRegistry.ENTITY_TYPES.register(modEventBus);
         SimlibCameraRegistry.ITEMS.register(modEventBus);
         com.verr1.simlib.forge.missile.SimlibMissileRegistry.ENTITY_TYPES.register(modEventBus);
-        HeightfieldNetwork.register();
-        SensorFrameNetwork.register();
         MinecraftForge.EVENT_BUS.register(this);
         MinecraftForge.EVENT_BUS.register(new CameraInteractionHandler());
     }
 
     @SubscribeEvent
     public void onRegisterCommands(RegisterCommandsEvent event) {
-        ensureTerrainCacheLoaded();
         event.getDispatcher().register(
                 Commands.literal(MOD_ID)
                         .requires(source -> source.hasPermission(2))
                         .then(Commands.literal("stats")
                                 .executes(context -> {
-                                    String line = SimlibCore.lodServer().stats().formatDebugLine();
+                                    String line = SimlibCore.lodServer().stats().formatDebugLine() + " " + SimlibFeedback.status() + " " + SimlibSync.status();
                                     context.getSource().sendSuccess(() -> Component.literal(line), false);
                                     return Command.SINGLE_SUCCESS;
                                 }))
@@ -328,33 +312,48 @@ public final class SimlibForgeMod {
         }
         ensureCoreStarted();
         SimlibCore.lodServer().ensureWorkerAlive();
-        ensureTerrainCacheLoaded();
-        VsShipSurfaceTracker.tick(event.getServer());
+        SimlibSync.tick(event.getServer());
+        long remaining = terrainLodBridge.flushDirtyCells();
+        terrainLodBridge.recordMovingCapture(VsShipSurfaceTracker.tick(event.getServer(), remaining));
         // Drain queued core world events and dispatch to platform listeners on the main
         // thread (tick boundary, no core locks held).
         SimlibCore.lodServer().drainAllEvents(SimlibEvents::dispatch);
         syncEntities(event.getServer());
-        terrainLodBridge.flushDirtyCells();
+        if (event.getServer().getTickCount() % 10 == 0) {
+            for (ServerLevel level : event.getServer().getAllLevels()) {
+                var pages = SimlibCore.lodServer().engine().terrainPages(SimlibWorldIds.of(level));
+                if (pages != null) for (var player : level.players()) {
+                    pages.nearby(player.getBlockX() >> 4, player.getBlockZ() >> 4);
+                }
+            }
+        }
         for (IrDebugRecorder recorder : irDebugRecorders.values()) {
             recorder.tick(event.getServer());
         }
-        if (hudRenderer != null) {
-            hudRenderer.tick(event.getServer());
-        }
-        syncHeightfieldClients(event.getServer());
     }
 
-    /**
-     * Startup terrain readback (plan A): after a restart the in-memory LOD world is empty and
-     * only re-streams chunks players walk into (4/tick). Persisted .slor data is submitted to
-     * the worker queue once per dimension so rays/sensors see the whole previously explored
-     * world immediately. Live snapshots still refresh any chunk the game loads afterwards
-     * (bridge keys off terrainChunkLiveSnapshotted). Disable with
-     * {@code -Dsimlib.lod.startupTerrainLoad=false}; cap by origin radius (blocks) with
-     * {@code -Dsimlib.lod.startupTerrainLoadBlockRadius=N}.
-     */
+    @SubscribeEvent
+    public void onSaveOpen(net.minecraftforge.event.server.ServerAboutToStartEvent event) {
+        var root = event.getServer().getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT);
+        SimlibCore.lodServer().beginSession(root.resolve("simlib").resolve("terrain"));
+        SimlibFeedback.start(event.getServer());
+        SimlibSync.start(event.getServer(), new SyncNetwork());
+    }
+
     @SubscribeEvent
     public void onServerStarted(ServerStartedEvent event) {
+        boolean legacy = Boolean.getBoolean("simlib.terrain.legacy");
+        var materials = MinecraftTerrainLodBridge.prepareMaterials(!legacy && STARTUP_TERRAIN_LOAD);
+        if (!legacy) {
+            var root = event.getServer().getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT);
+            for (ServerLevel level : event.getServer().getAllLevels()) {
+                var directory = net.minecraft.world.level.dimension.DimensionType.getStorageFolder(
+                        level.dimension(), root).resolve("region");
+                var pages = SimlibCore.lodServer().engine().openTerrain(SimlibWorldIds.of(level),null);
+                if (materials != null) pages.startBaker(directory,materials);
+            }
+            return;
+        }
         if (!serverWorkEnabled || !STARTUP_TERRAIN_LOAD) {
             return;
         }
@@ -378,6 +377,8 @@ public final class SimlibForgeMod {
 
     @SubscribeEvent
     public void onServerStopping(ServerStoppingEvent event) {
+        SimlibSync.stop(event.getServer());
+        SimlibFeedback.stop(event.getServer());
         SimlibCore.clearWorldStates();
         // External twin drivers die with the server: their claims must not leak into the
         // next session's auto-mirror (a stale claim would silently hide that entity).
@@ -397,26 +398,24 @@ public final class SimlibForgeMod {
     }
 
     @SubscribeEvent
-    public void onPlayerLoggedOut(PlayerEvent.PlayerLoggedOutEvent event) {
-        if (event.getEntity() instanceof ServerPlayer player) {
-            heightfieldSyncedPlayers.remove(player.getUUID());
-            if (hudRenderer != null) {
-                hudRenderer.onPlayerLoggedOut(player);
-            }
-        }
-    }
-
-    @SubscribeEvent
     public void onChunkLoad(ChunkEvent.Load event) {
         if (!serverWorkEnabled) {
             return;
         }
         ensureCoreStarted();
-        ensureTerrainCacheLoaded();
         if (event.getLevel() instanceof ServerLevel level && event.getChunk() instanceof LevelChunk chunk) {
+            if (isVsShipyardPosition(level, chunk.getPos().getWorldPosition())) {
+                VsShipSurfaceTracker.chunkLoaded(level, chunk);
+                return;
+            }
             terrainLodBridge.ensureChunk(level, chunk);
-            sendHeightfield(level, chunk);
         }
+    }
+
+    @SubscribeEvent
+    public void onChunkUnload(ChunkEvent.Unload event) {
+        if (event.getLevel() instanceof ServerLevel level && event.getChunk() instanceof LevelChunk chunk)
+            VsShipSurfaceTracker.chunkUnloaded(level, chunk);
     }
 
     @SubscribeEvent
@@ -425,14 +424,11 @@ public final class SimlibForgeMod {
             return;
         }
         ensureCoreStarted();
-        ensureTerrainCacheLoaded();
         boolean shipyard = isVsShipyardPosition(event.getLevel(), event.getPos());
         if (!shipyard) {
             terrainLodBridge.markDirty(event.getLevel(), event.getPos());
-        }
-        VsShipSurfaceTracker.onPotentialVsBlockChanged(event.getLevel(), event.getPos());
-        if (!shipyard && event.getLevel() instanceof ServerLevel level) {
-            sendHeightfieldForPos(level, event.getPos());
+        } else {
+            VsShipSurfaceTracker.onPotentialVsBlockChanged(event.getLevel(), event.getPos());
         }
     }
 
@@ -442,14 +438,11 @@ public final class SimlibForgeMod {
             return;
         }
         ensureCoreStarted();
-        ensureTerrainCacheLoaded();
         boolean shipyard = isVsShipyardPosition(event.getLevel(), event.getPos());
         if (!shipyard) {
             terrainLodBridge.markDirty(event.getLevel(), event.getPos());
-        }
-        VsShipSurfaceTracker.onPotentialVsBlockChanged(event.getLevel(), event.getPos());
-        if (!shipyard && event.getLevel() instanceof ServerLevel level) {
-            sendHeightfieldForPos(level, event.getPos());
+        } else {
+            VsShipSurfaceTracker.onPotentialVsBlockChanged(event.getLevel(), event.getPos());
         }
     }
 
@@ -459,63 +452,16 @@ public final class SimlibForgeMod {
             return;
         }
         ensureCoreStarted();
-        ensureTerrainCacheLoaded();
         boolean shipyard = isVsShipyardPosition(event.getLevel(), event.getPos());
         if (!shipyard) {
             terrainLodBridge.markDirty(event.getLevel(), event.getPos());
+        } else {
+            VsShipSurfaceTracker.onPotentialVsBlockChanged(event.getLevel(), event.getPos());
         }
-        if (!shipyard && event.getLevel() instanceof ServerLevel level) {
-            sendHeightfieldForPos(level, event.getPos());
-        }
-        VsShipSurfaceTracker.onPotentialVsBlockChanged(event.getLevel(), event.getPos());
     }
 
     private static void ensureCoreStarted() {
         SimlibCore.start();
-    }
-
-    private static void sendHeightfield(ServerLevel level, LevelChunk chunk) {
-        for (ServerPlayer player : level.getServer().getPlayerList().getPlayers()) {
-            HeightfieldNetwork.sendToPlayer(player, level, chunk, SimlibWorldIds.of(level));
-        }
-    }
-
-    private static void sendHeightfieldForPos(ServerLevel level, BlockPos pos) {
-        LevelChunk chunk = level.getChunkSource().getChunkNow(
-                Math.floorDiv(pos.getX(), 16),
-                Math.floorDiv(pos.getZ(), 16)
-        );
-        if (chunk != null) {
-            sendHeightfield(level, chunk);
-        }
-    }
-
-    private void syncHeightfieldClients(MinecraftServer server) {
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-            if (!heightfieldSyncedPlayers.add(player.getUUID())) {
-                continue;
-            }
-            sendHeightfieldRadius(player);
-        }
-    }
-
-    private static void sendHeightfieldRadius(ServerPlayer player) {
-        ServerLevel level = player.serverLevel();
-        int radius = 8;
-        int centerX = player.blockPosition().getX() >> 4;
-        int centerZ = player.blockPosition().getZ() >> 4;
-        for (int dz = -radius; dz <= radius; dz++) {
-            for (int dx = -radius; dx <= radius; dx++) {
-                LevelChunk chunk = level.getChunkSource().getChunkNow(centerX + dx, centerZ + dz);
-                if (chunk != null) {
-                    HeightfieldNetwork.sendToPlayer(player, level, chunk, SimlibWorldIds.of(level));
-                }
-            }
-        }
-    }
-
-    private void ensureTerrainCacheLoaded() {
-        ensureCoreStarted();
     }
 
     @SubscribeEvent
@@ -530,7 +476,7 @@ public final class SimlibForgeMod {
         if (!shouldTrackEntity(entity)) {
             return;
         }
-        // Externally claimed entities (e.g. mwr missile twins owning mc:<uuid>) are fully
+        // Externally claimed entities are fully
         // managed by their claimer: no auto mirror, no leave-side removal either.
         if (ExternalMirrorClaims.isClaimed(SimlibWorldIds.of(level), entity.getUUID())) {
             return;
@@ -843,8 +789,12 @@ public final class SimlibForgeMod {
 
     /** Called by the LevelChunk mixin so non-Forge-event changes (pistons/mods/etc.) update LOD. */
     public static void onChunkBlockStateChanged(Level level, BlockPos pos) {
+        if (!isVsShipyardPosition(level, pos)) onTerrainBlockChanged(level, pos);
+    }
+
+    public static void onTerrainBlockChanged(Level level, BlockPos pos) {
         MinecraftTerrainLodBridge bridge = activeTerrainLodBridge;
-        if (serverWorkEnabled && bridge != null && !isVsShipyardPosition(level, pos)) {
+        if (serverWorkEnabled && bridge != null) {
             bridge.markDirty(level, pos);
         }
     }

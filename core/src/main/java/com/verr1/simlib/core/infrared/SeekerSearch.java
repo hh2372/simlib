@@ -60,9 +60,9 @@ public final class SeekerSearch {
                 evaluation.occlusionRaysUsed(),
                 worldVersion,
                 terrainVersion,
-                dynamicVersion
+                dynamicVersion, evaluation.terrainComplete()
         );
-        cache.update(worldId, query, result, tick);
+        if (evaluation.terrainComplete()) cache.update(worldId, query, result, tick);
         return result;
     }
 }

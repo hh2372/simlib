@@ -9,12 +9,13 @@ import com.verr1.simlib.core.sensor.SensorMaterialProfile;
 import com.verr1.simlib.core.math.Vec3d;
 
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
- * Hybrid terrain occlusion index combining FlatHeightField with tile max-height pyramid.
- * Coarse 16m/64m tile traversal skips empty space; fine 2m DDA gives precise occlusion.
- * Tile pyramids live inside each 512x512-block region, so sparse worlds cost nothing.
+ * Public terrain query entry. Paged worlds trace an immutable 1 m snapshot.
+ * Legacy callers can still build the 2 m height-field variant from coarse cells.
  */
 public final class HybridTerrainIndex {
     private static final ThreadLocal<TraceScratch> TRACE_SCRATCH =
@@ -22,20 +23,43 @@ public final class HybridTerrainIndex {
     private static final double SUBCELL_SIZE = 2.0;
     private static final double TILE_SIZE_16 = 16.0;
     private static final double TILE_SIZE_64 = 64.0;
+    private static final double TILE_SIZE_512 = 512.0;
+    private static final double TILE_SIZE_1024 = 1024.0;
     private static final short MARGIN_SUBCELL = 2;
 
     public final FlatHeightField heightField;
+    private final Map<Long, Short> tileMax1024;
+
+    private final TerrainQuerySnapshot voxels;
+
+    HybridTerrainIndex(TerrainQuerySnapshot voxels) {
+        this.voxels = voxels;
+        heightField = FlatHeightField.empty();
+        tileMax1024 = Map.of();
+    }
 
     private HybridTerrainIndex(FlatHeightField heightField) {
+        voxels = null;
         this.heightField = heightField;
+        Map<Long, Short> maxima = new HashMap<>();
+        for (FlatHeightFieldRegion region : heightField.regions()) {
+            short maxY = region.maxSubcellY();
+            if (maxY != FlatHeightField.NO_TERRAIN) {
+                long key = tileKey(Math.floorDiv(region.regionX, 2), Math.floorDiv(region.regionZ, 2));
+                maxima.merge(key, maxY, (left, right) -> (short) Math.max(left, right));
+            }
+        }
+        this.tileMax1024 = Map.copyOf(maxima);
     }
 
     public static HybridTerrainIndex empty() {
         return new HybridTerrainIndex(FlatHeightField.empty());
     }
 
+    public boolean paged() { return voxels != null; }
+
     public boolean isEmpty() {
-        return heightField.isEmpty();
+        return voxels == null && heightField.isEmpty();
     }
 
     public static HybridTerrainIndex build(Collection<LodTerrainCell> terrainCells) {
@@ -47,6 +71,7 @@ public final class HybridTerrainIndex {
     }
 
     public OcclusionHit hitSegment(Vec3d origin, Vec3d target, double opaqueThreshold) {
+        if (voxels != null) return voxels.trace(origin, target, opaqueThreshold);
         if (isEmpty() || !OcclusionMath.finite(origin) || !OcclusionMath.finite(target)) {
             return OcclusionHit.NONE;
         }
@@ -74,9 +99,9 @@ public final class HybridTerrainIndex {
                 return OcclusionHit.NONE;
             }
             OcclusionMath.traverseGrid(
-                    origin, target, TILE_SIZE_64,
+                    origin, target, TILE_SIZE_1024,
                     scratch.worldRange[0], scratch.worldRange[1],
-                    scratch.tile64Visitor
+                    scratch.tile1024Visitor
             );
 
             if (Double.isInfinite(scratch.hitDistance)) {
@@ -107,14 +132,19 @@ public final class HybridTerrainIndex {
         return gridEntryNormal(origin, target, hitX, hitY, hitZ);
     }
 
+    public String surfaceMaterialId(Vec3d hitPosition, Vec3d direction) {
+        return voxels == null ? surfaceMaterialId(hitPosition) : voxels.material(hitPosition,direction);
+    }
+
     public String surfaceMaterialId(Vec3d hitPosition) {
+        if (voxels != null && hitPosition != null) return voxels.material(hitPosition, new Vec3d(0,0,0));
         if (hitPosition == null || !OcclusionMath.finite(hitPosition)) {
             return SensorMaterialProfile.DEFAULT_ID;
         }
         return heightField.materialIdAt(hitPosition.x(), hitPosition.y(), hitPosition.z());
     }
 
-    private static Vec3d gridEntryNormal(
+    private Vec3d gridEntryNormal(
             Vec3d origin,
             Vec3d target,
             double hitX,
@@ -125,9 +155,9 @@ public final class HybridTerrainIndex {
         double dy = target.y() - origin.y();
         double dz = target.z() - origin.z();
         double tolerance = 1.0e-6;
-        boolean boundaryX = onGridBoundary(hitX, SUBCELL_SIZE, tolerance);
-        boolean boundaryY = onGridBoundary(hitY, SUBCELL_SIZE, tolerance);
-        boolean boundaryZ = onGridBoundary(hitZ, SUBCELL_SIZE, tolerance);
+        boolean boundaryX = onGridBoundary(hitX, voxels == null ? SUBCELL_SIZE : 1.0, tolerance);
+        boolean boundaryY = onGridBoundary(hitY, voxels == null ? SUBCELL_SIZE : 1.0, tolerance);
+        boolean boundaryZ = onGridBoundary(hitZ, voxels == null ? SUBCELL_SIZE : 1.0, tolerance);
         double scoreX = boundaryX ? Math.abs(dx) : -1.0;
         double scoreY = boundaryY ? Math.abs(dy) : -1.0;
         double scoreZ = boundaryZ ? Math.abs(dz) : -1.0;
@@ -170,6 +200,10 @@ public final class HybridTerrainIndex {
         );
     }
 
+    private static long tileKey(int tileX, int tileZ) {
+        return ((long) tileX << 32) | (tileZ & 0xFFFFFFFFL);
+    }
+
     private static boolean rayPassesAbove(
             Vec3d origin,
             double dy,
@@ -206,8 +240,12 @@ public final class HybridTerrainIndex {
 
     private static final class TraceScratch {
         final double[] worldRange = new double[2];
+        final double[] tile1024Range = new double[2];
+        final double[] tile512Range = new double[2];
         final double[] tile64Range = new double[2];
         final double[] tile16Range = new double[2];
+        final OcclusionMath.GridVisitor tile1024Visitor = this::visitTile1024;
+        final OcclusionMath.GridVisitor tile512Visitor = this::visitTile512;
         final OcclusionMath.GridVisitor tile64Visitor = this::visitTile64;
         final OcclusionMath.GridVisitor tile16Visitor = this::visitTile16;
         final OcclusionMath.GridVisitor subcellVisitor = this::visitSubcell;
@@ -253,6 +291,30 @@ public final class HybridTerrainIndex {
             this.index = null;
             this.origin = null;
             this.target = null;
+        }
+
+        private boolean visitTile1024(int tileX, int tileY, int tileZ, double ignoredTEnter) {
+            Short tileMax = index.tileMax1024.get(tileKey(tileX, tileZ));
+            if (tileMax == null
+                    || !intersectTile(origin, target, tileX, tileY, tileZ, TILE_SIZE_1024, tile1024Range)
+                    || rayPassesAbove(origin, dy, tile1024Range[0], tile1024Range[1], tileMax)) {
+                return false;
+            }
+            return OcclusionMath.traverseGrid(
+                    origin, target, TILE_SIZE_512, tile1024Range[0], tile1024Range[1], tile512Visitor
+            );
+        }
+
+        private boolean visitTile512(int tileX, int tileY, int tileZ, double ignoredTEnter) {
+            FlatHeightFieldRegion region = index.heightField.regionAt(tileX, tileZ);
+            if (region == null || region.maxSubcellY() == FlatHeightField.NO_TERRAIN
+                    || !intersectTile(origin, target, tileX, tileY, tileZ, TILE_SIZE_512, tile512Range)
+                    || rayPassesAbove(origin, dy, tile512Range[0], tile512Range[1], region.maxSubcellY())) {
+                return false;
+            }
+            return OcclusionMath.traverseGrid(
+                    origin, target, TILE_SIZE_64, tile512Range[0], tile512Range[1], tile64Visitor
+            );
         }
 
         private boolean visitTile64(int tileX, int tileY, int tileZ, double ignoredTEnter) {

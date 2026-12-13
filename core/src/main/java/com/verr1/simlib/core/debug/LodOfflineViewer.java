@@ -25,7 +25,13 @@ public final class LodOfflineViewer {
         LodWorldServer lodServer = LodWorldServer.createForTerrainRoot(terrainRoot);
         int loadedChunks;
         LodDebugWebServer webServer;
-        if (options.rayDebug()) {
+        if (!Boolean.getBoolean("simlib.terrain.legacy") && java.nio.file.Files.isDirectory(
+                terrainRoot.resolve(options.worldId().replaceAll("[^A-Za-z0-9_-]","_")).resolve("v3"))) {
+            lodServer.engine().openTerrain(options.worldId(),null);
+            loadedChunks = 0;
+            webServer = options.rayDebug() ? LodDebugWebServer.createWithRayDebug(lodServer)
+                    : LodDebugWebServer.createDefault(lodServer);
+        } else if (options.rayDebug()) {
             if (options.rayDebugLoadBlockRadius() > 0) {
                 loadedChunks = lodServer.loadCachedTerrainChunksInBlockRadius(options.worldId(), options.rayDebugLoadBlockRadius());
             } else {

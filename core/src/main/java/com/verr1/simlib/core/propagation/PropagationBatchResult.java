@@ -9,6 +9,8 @@ public record PropagationBatchResult(
         long terrainVersion,
         long dynamicVersion
 ) {
+    public boolean terrainComplete() { return hits.stream().allMatch(PropagationHit::terrainComplete); }
+
     public PropagationBatchResult {
         hits = List.copyOf(Objects.requireNonNull(hits, "hits"));
     }

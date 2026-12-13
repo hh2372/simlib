@@ -7,8 +7,13 @@ public record OcclusionRayResult(
         boolean blocked,
         OccluderType occluderType,
         String occluderId,
-        double hitDistance
+        double hitDistance,
+        boolean terrainComplete
 ) {
+    public OcclusionRayResult(String rayId, boolean blocked, OccluderType occluderType, String occluderId, double hitDistance) {
+        this(rayId, blocked, occluderType, occluderId, hitDistance, true);
+    }
+
     public OcclusionRayResult {
         Objects.requireNonNull(rayId, "rayId");
         Objects.requireNonNull(occluderType, "occluderType");

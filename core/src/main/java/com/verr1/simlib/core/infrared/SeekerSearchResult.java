@@ -11,8 +11,13 @@ public record SeekerSearchResult(
         int occlusionRaysUsed,
         long worldVersion,
         long terrainVersion,
-        long dynamicVersion
+        long dynamicVersion,
+        boolean terrainComplete
 ) {
+    public SeekerSearchResult(String id,List<SeekerContact> contacts,int candidates,int refined,int rays,
+            long world,long terrain,long dynamic) {
+        this(id,contacts,candidates,refined,rays,world,terrain,dynamic,true);
+    }
     public SeekerSearchResult {
         Objects.requireNonNull(seekerId, "seekerId");
         contacts = List.copyOf(Objects.requireNonNull(contacts, "contacts"));

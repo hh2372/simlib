@@ -41,7 +41,7 @@ public final class SlmtEncoder {
         header.putInt(mesh.tileZ());
         header.putFloat(mesh.originX());
         header.putFloat(mesh.originZ());
-        header.putFloat(TerrainTileMesh.POSITION_SCALE);
+        header.putFloat(mesh.positionScale());
         header.putFloat(mesh.minY());
         header.putFloat(mesh.maxY());
         header.putInt(mesh.vertexCount());

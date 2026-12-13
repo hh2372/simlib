@@ -5,6 +5,8 @@ import com.verr1.simlib.core.body.PhysicalCubeEntity;
 import com.verr1.simlib.core.body.PhysicalEntityPoseInput;
 import com.verr1.simlib.core.body.PhysicalEntityShapeInput;
 import com.verr1.simlib.core.body.PhysicalEntitySurfacePatchInput;
+import com.verr1.simlib.core.body.PhysicalEntityBlockPatchInput;
+import com.verr1.simlib.core.body.BodyBlockGrid;
 import com.verr1.simlib.core.infrared.IrDecoySource;
 import com.verr1.simlib.core.infrared.IrSeekerFrameQuery;
 import com.verr1.simlib.core.infrared.IrSeekerFrameResult;
@@ -66,7 +68,30 @@ public final class LodWorldServer implements AutoCloseable {
     private static final int DEFAULT_MAX_UPDATES_PER_TICK = 2048;
     private static final long DEFAULT_TICK_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
 
-    private final LodWorldEngine engine;
+    private volatile LodWorldEngine engine;
+    private final Object dispatch = new Object();
+    private boolean accepting = true;
+
+    /** The engine identity is the generation token. Queue entries never cross a save boundary. */
+    public void beginSession(Path root) {
+        endSession();
+        synchronized (this) {
+            engine = LodWorldEngine.create(root);
+            accepting = true;
+        }
+    }
+
+    public void endSession() {
+        synchronized (this) {
+            if (!accepting) return;
+            accepting = false;
+        }
+        synchronized (dispatch) {
+            while (!priorityUpdateQueue.isEmpty() || !updateQueue.isEmpty()) drainOnce();
+            engine.close();
+        }
+    }
+
     private final BlockingQueue<Consumer<LodWorldEngine>> priorityUpdateQueue;
     private final BlockingQueue<Consumer<LodWorldEngine>> updateQueue;
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -201,7 +226,8 @@ public final class LodWorldServer implements AutoCloseable {
         return submit(command, true);
     }
 
-    private boolean submit(Consumer<LodWorldEngine> command, boolean priority) {
+    private synchronized boolean submit(Consumer<LodWorldEngine> command, boolean priority) {
+        if (!accepting) return false;
         Objects.requireNonNull(command, "command");
         BlockingQueue<Consumer<LodWorldEngine>> queue = priority ? priorityUpdateQueue : updateQueue;
         boolean accepted = queue.offer(command);
@@ -235,6 +261,15 @@ public final class LodWorldServer implements AutoCloseable {
 
     public boolean registerPhysicalEntityShape(String worldId, PhysicalEntityShapeInput input) {
         return submit(engine -> engine.registerPhysicalEntityShape(worldId, input));
+    }
+
+    public boolean applyPhysicalEntityBlockPatch(String worldId, PhysicalEntityBlockPatchInput input,
+                                                 PhysicalEntityPoseInput pose) {
+        return submit(engine -> engine.applyPhysicalEntityBlockPatch(worldId, input, pose));
+    }
+
+    public java.util.Optional<BodyBlockGrid> physicalEntityBlocks(String worldId, String entityId) {
+        return engine.physicalEntityBlocks(worldId, entityId);
     }
 
     public boolean applyPhysicalEntitySurfacePatch(String worldId, PhysicalEntitySurfacePatchInput input) {
@@ -366,7 +401,7 @@ public final class LodWorldServer implements AutoCloseable {
      */
     public PropagationHit tracePropagation(String worldId, PropagationRay ray) {
         PropagationHit hit = engine.tracePropagation(worldId, ray);
-        if (!hit.blocked() && TERRAIN_BACKFILL_ENABLED
+        if (!hit.blocked() && engine.terrainPages(worldId)==null && TERRAIN_BACKFILL_ENABLED
                 && backfillPersistedTerrainAlongSegment(worldId, ray.origin(), ray.target()) > 0) {
             hit = engine.tracePropagation(worldId, ray);
         }
@@ -377,7 +412,7 @@ public final class LodWorldServer implements AutoCloseable {
      *  miss-triggered transparent terrain backfill. */
     public PropagationSurfaceHit tracePropagationSurface(String worldId, PropagationRay ray) {
         PropagationSurfaceHit hit = engine.tracePropagationSurface(worldId, ray);
-        if (!hit.blocked() && TERRAIN_BACKFILL_ENABLED
+        if (!hit.blocked() && engine.terrainPages(worldId)==null && TERRAIN_BACKFILL_ENABLED
                 && backfillPersistedTerrainAlongSegment(worldId, ray.origin(), ray.target()) > 0) {
             hit = engine.tracePropagationSurface(worldId, ray);
         }
@@ -886,7 +921,7 @@ public final class LodWorldServer implements AutoCloseable {
         while (running.get()) {
             long started = System.nanoTime();
             try {
-                drainOnce();
+                synchronized (dispatch) { drainOnce(); }
             } catch (Throwable error) {
                 failedUpdates.incrementAndGet();
                 recordFailure(error);
@@ -929,8 +964,8 @@ public final class LodWorldServer implements AutoCloseable {
 
     @Override
     public void close() {
+        endSession();
         stop();
-        engine.close();
     }
 
     public record Stats(

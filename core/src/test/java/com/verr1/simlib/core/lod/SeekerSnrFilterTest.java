@@ -14,7 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Detector sensitivity in the query (2026-08-21): SeekerQuery.noiseFloorSignal +
+ * Detector sensitivity in the query: SeekerQuery.noiseFloorSignal +
  * minimumSnr drop sub-threshold candidates before they consume the maxCandidates slots,
  * so warm noise-level blobs cannot crowd real targets out of the candidate/refinement
  * budget. Legacy queries (noise floor 0) keep the unfiltered behaviour.

@@ -3,7 +3,7 @@ com.verr1.simlib.core.body
 com.verr1.simlib.core.debug
 com.verr1.simlib.core.debug.guidance
 com.verr1.simlib.core.event
-com.verr1.simlib.core.hud
+com.verr1.simlib.core.feedback
 com.verr1.simlib.core.infrared
 com.verr1.simlib.core.math
 com.verr1.simlib.core.propagation
@@ -11,4 +11,5 @@ com.verr1.simlib.core.radar
 com.verr1.simlib.core.sensor
 com.verr1.simlib.core.signal
 com.verr1.simlib.core.surface
+com.verr1.simlib.core.sync
 com.verr1.simlib.core.world

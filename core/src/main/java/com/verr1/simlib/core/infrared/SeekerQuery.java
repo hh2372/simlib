@@ -8,7 +8,7 @@ import java.util.Objects;
 
 /**
  * Seeker search query. Besides geometry and budget it can now carry detector physics
- * (2026-08-21): {@link #noiseFloorSignal()} is the receiver noise floor in the same units as
+ * {@link #noiseFloorSignal()} is the receiver noise floor in the same units as
  * the target thermal signal, and {@link #minimumSnr()} is the detection SNR gate. When the
  * noise floor is positive the candidate stage drops contacts whose raw thermal signal is below
  * {@code noiseFloorSignal * minimumSnr} before they consume the candidate/refinement budgets,
